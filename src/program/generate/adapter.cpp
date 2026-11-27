@@ -405,6 +405,8 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
         lreq.diag_tier_frozen = o.diag_tier_frozen;
         lreq.kv = o.kv;
         lreq.ple_io = o.ple_io;
+        lreq.lora = o.lora;
+        lreq.lora_scale = o.lora_scale;
         lreq.rope = o.rope;
         lreq.route = o.route;
         lreq.kv_resident = o.kv_resident;
