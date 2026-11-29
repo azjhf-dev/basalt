@@ -488,95 +488,120 @@ std::vector<Vec> hca_forward(const Geometry& g, const HcaWeights& w, const std::
 
 // ------------------------------------------------------------ MLA
 
-MlaResult mla_forward(const Geometry& g, const MlaWeights& w, const std::vector<Vec>& x) {
+MlaPrepared mla_prepare(const Geometry& g, const MlaWeights& w, const std::vector<Vec>& x) {
     const int T = (int) x.size();
     const int nh = g.n_head, nope = g.mla_qk - g.rope_dim, rot = g.rope_dim, v = g.mla_v;
     const float eps = g.rms_eps;
     const RopeParams rope = plain_rope(g);
-    const float scale = 1.f / std::sqrt((float) g.mla_qk);
 
-    std::vector<Vec> q_c(T), gate(T), kv_c(T), k_pe(T);
-    std::vector<std::vector<Vec>> q_abs(T), q_pe(T);
+    MlaPrepared p;
+    p.T = T;
+    p.q_c.resize((size_t) T * g.q_lora);
+    p.gate.resize((size_t) T * nh * v);
+    p.q_abs.resize((size_t) T * nh * g.kv_lora);
+    p.q_pe.resize((size_t) T * nh * rot);
+    p.kv_c.resize((size_t) T * g.kv_lora);
+    p.k_pe.resize((size_t) T * rot);
+    p.ik.resize((size_t) T * g.idx_dim);
+    p.iq.resize((size_t) T * g.idx_heads * g.idx_dim);
+    p.iw.resize((size_t) T * g.idx_heads);
     for (int t = 0; t < T; ++t) {
-        q_c[t] = matvec(w.q_a, x[t].data());
-        rmsnorm_inplace(q_c[t], &w.q_a_norm, eps);
-        const Vec gv = matvec(w.gate, q_c[t].data());
-        gate[t].resize(nh * v);
-        for (int i = 0; i < nh * v; ++i) gate[t][i] = sigmoid(gv[i]);
-        const Vec qf = matvec(w.q_b, q_c[t].data());
+        Vec q_c = matvec(w.q_a, x[t].data());
+        rmsnorm_inplace(q_c, &w.q_a_norm, eps);
+        std::copy(q_c.begin(), q_c.end(), p.q_c.data() + (size_t) t * g.q_lora);
+        const Vec gv = matvec(w.gate, q_c.data());
+        for (int i = 0; i < nh * v; ++i) p.gate[(size_t) t * nh * v + i] = sigmoid(gv[i]);
+        const Vec qf = matvec(w.q_b, q_c.data());
         const Vec kvf = matvec(w.kv_a, x[t].data());
-        kv_c[t].assign(kvf.begin(), kvf.begin() + g.kv_lora);
-        rmsnorm_inplace(kv_c[t], &w.kv_a_norm, eps);
-        k_pe[t].assign(kvf.begin() + g.kv_lora, kvf.end());
-        rope_inplace(k_pe[t].data(), 0, t, rope);
-        q_abs[t].resize(nh);
-        q_pe[t].resize(nh);
+        Vec kv_c(kvf.begin(), kvf.begin() + g.kv_lora);
+        rmsnorm_inplace(kv_c, &w.kv_a_norm, eps);
+        std::copy(kv_c.begin(), kv_c.end(), p.kv_c.data() + (size_t) t * g.kv_lora);
+        std::copy(kvf.begin() + g.kv_lora, kvf.end(), p.k_pe.data() + (size_t) t * rot);
+        rope_inplace(p.k_pe.data() + (size_t) t * rot, 0, t, rope);
         for (int h = 0; h < nh; ++h) {
             const float* qh = qf.data() + h * g.mla_qk;
             // absorb k_b into the query: rows [h*(nope+v), h*(nope+v)+nope) of kv_b
-            q_abs[t][h].assign(g.kv_lora, 0.f);
+            float* qa = p.q_abs.data() + ((size_t) t * nh + h) * g.kv_lora;
             for (int c = 0; c < g.kv_lora; ++c) {
                 double acc = 0.0;
                 for (int n = 0; n < nope; ++n) acc += (double) qh[n] * w.kv_b.row(h * (nope + v) + n)[c];
-                q_abs[t][h][c] = (float) acc;
+                qa[c] = (float) acc;
             }
-            q_pe[t][h].assign(qh + nope, qh + nope + rot);
-            rope_inplace(q_pe[t][h].data(), 0, t, rope);
+            float* qp = p.q_pe.data() + ((size_t) t * nh + h) * rot;
+            std::copy(qh + nope, qh + nope + rot, qp);
+            rope_inplace(qp, 0, t, rope);
         }
     }
+
+    // the indexer inputs: LayerNorm + NEOX rope keys, roped queries, scaled head weights
+    const float is = 1.f / std::sqrt((float) (g.idx_dim * g.idx_heads));
+    for (int t = 0; t < T; ++t) {
+        Vec ik = matvec(w.idx_k, x[t].data());
+        layernorm_inplace(ik, w.idx_k_norm, w.idx_k_norm_b, 1e-6f);
+        std::copy(ik.begin(), ik.end(), p.ik.data() + (size_t) t * g.idx_dim);
+        rope_neox_inplace(p.ik.data() + (size_t) t * g.idx_dim, t, rope);
+        const Vec iqf = matvec(w.idx_q_b, p.q_c.data() + (size_t) t * g.q_lora);
+        for (int h = 0; h < g.idx_heads; ++h) {
+            float* qh = p.iq.data() + ((size_t) t * g.idx_heads + h) * g.idx_dim;
+            std::copy(iqf.begin() + h * g.idx_dim, iqf.begin() + (h + 1) * g.idx_dim, qh);
+            rope_neox_inplace(qh, t, rope);
+        }
+        Vec iw = matvec(w.idx_proj, x[t].data());
+        for (int h = 0; h < g.idx_heads; ++h) p.iw[(size_t) t * g.idx_heads + h] = iw[h] * is;
+    }
+    return p;
+}
+
+void mla_attention_ref(const Geometry& g, const MlaWeights& w, const MlaPrepared& p, int t, int h,
+                       float* out) {
+    const int nh = g.n_head, nope = g.mla_qk - g.rope_dim, rot = g.rope_dim, v = g.mla_v;
+    const float scale = 1.f / std::sqrt((float) g.mla_qk);
+    const float* qa = p.q_abs.data() + ((size_t) t * nh + h) * g.kv_lora;
+    const float* qp = p.q_pe.data() + ((size_t) t * nh + h) * rot;
+    Vec scores(t + 1);
+    for (int j = 0; j <= t; ++j) {
+        const float s1 = dot(qa, p.kv_c.data() + (size_t) j * g.kv_lora, g.kv_lora);
+        const float s2 = dot(qp, p.k_pe.data() + (size_t) j * rot, rot);
+        scores[j] = scale * (s1 + s2);
+    }
+    const Vec pr = softmax_with_sink(scores, w.sinks[h]);
+    Vec a(g.kv_lora, 0.f);
+    for (int j = 0; j <= t; ++j)
+        for (int c = 0; c < g.kv_lora; ++c) a[c] += pr[j] * p.kv_c[(size_t) j * g.kv_lora + c];
+    for (int r = 0; r < v; ++r)   // v_b: rows [h*(nope+v)+nope, (h+1)*(nope+v))
+        out[r] = dot(w.kv_b.row(h * (nope + v) + nope + r), a.data(), g.kv_lora);
+}
+
+float mla_indexer_ref(const Geometry& g, const MlaPrepared& p, int t, int j) {
+    float s = 0.f;
+    for (int h = 0; h < g.idx_heads; ++h)
+        s += std::max(0.f, dot(p.iq.data() + ((size_t) t * g.idx_heads + h) * g.idx_dim,
+                               p.ik.data() + (size_t) j * g.idx_dim, g.idx_dim)) *
+             p.iw[(size_t) t * g.idx_heads + h];
+    return s;
+}
+
+MlaResult mla_forward(const Geometry& g, const MlaWeights& w, const std::vector<Vec>& x) {
+    const MlaPrepared p = mla_prepare(g, w, x);
+    const int T = p.T;
+    const int nh = g.n_head, v = g.mla_v;
 
     MlaResult res;
     res.out.assign(T, Vec(g.n_embd, 0.f));
     for (int t = 0; t < T; ++t) {
         std::vector<Vec> heads(nh, Vec(v, 0.f));
-        Vec scores(t + 1);
-        for (int h = 0; h < nh; ++h) {
-            Vec Q(g.kv_lora + rot);
-            std::copy(q_abs[t][h].begin(), q_abs[t][h].end(), Q.begin());
-            std::copy(q_pe[t][h].begin(), q_pe[t][h].end(), Q.begin() + g.kv_lora);
-            for (int j = 0; j <= t; ++j) {
-                const float s1 = dot(Q.data(), kv_c[j].data(), g.kv_lora);
-                const float s2 = dot(Q.data() + g.kv_lora, k_pe[j].data(), rot);
-                scores[j] = scale * (s1 + s2);
-            }
-            const Vec p = softmax_with_sink(scores, w.sinks[h]);
-            Vec a(g.kv_lora, 0.f);
-            for (int j = 0; j <= t; ++j)
-                for (int c = 0; c < g.kv_lora; ++c) a[c] += p[j] * kv_c[j][c];            for (int r = 0; r < v; ++r)   // v_b: rows [h*(nope+v)+nope, (h+1)*(nope+v))
-                heads[h][r] = dot(w.kv_b.row(h * (nope + v) + nope + r), a.data(), g.kv_lora);
-        }
+        for (int h = 0; h < nh; ++h) mla_attention_ref(g, w, p, t, h, heads[h].data());
         head_mix(heads, w.vha);
         Vec mix(nh * v);
         for (int h = 0; h < nh; ++h)
-            for (int r = 0; r < v; ++r) mix[h * v + r] = heads[h][r] * gate[t][h * v + r];
+            for (int r = 0; r < v; ++r) mix[h * v + r] = heads[h][r] * p.gate[(size_t) t * nh * v + h * v + r];
         res.out[t] = matvec(w.o, mix.data());
     }
 
-    // the lightning indexer: LayerNorm + NEOX rope keys, per-head relu scores weighted by a projection
+    // the lightning indexer scores, -inf above the diagonal
     res.idx_scores.assign(T, Vec(T, -kInf));
-    std::vector<Vec> ik(T), iw(T);
-    std::vector<std::vector<Vec>> iq(T);
-    for (int t = 0; t < T; ++t) {
-        ik[t] = matvec(w.idx_k, x[t].data());
-        layernorm_inplace(ik[t], w.idx_k_norm, w.idx_k_norm_b, 1e-6f);
-        rope_neox_inplace(ik[t].data(), t, rope);
-        const Vec iqf = matvec(w.idx_q_b, q_c[t].data());
-        iq[t].resize(g.idx_heads);
-        for (int h = 0; h < g.idx_heads; ++h) {
-            iq[t][h].assign(iqf.begin() + h * g.idx_dim, iqf.begin() + (h + 1) * g.idx_dim);
-            rope_neox_inplace(iq[t][h].data(), t, rope);
-        }
-        iw[t] = matvec(w.idx_proj, x[t].data());
-        const float is = 1.f / std::sqrt((float) (g.idx_dim * g.idx_heads));
-        for (float& f : iw[t]) f *= is;
-    }
     for (int t = 0; t < T; ++t)
-        for (int j = 0; j <= t; ++j) {
-            float s = 0.f;
-            for (int h = 0; h < g.idx_heads; ++h)
-                s += std::max(0.f, dot(iq[t][h].data(), ik[j].data(), g.idx_dim)) * iw[t][h];
-            res.idx_scores[t][j] = s;
-        }
+        for (int j = 0; j <= t; ++j) res.idx_scores[t][j] = mla_indexer_ref(g, p, t, j);
     return res;
 }
 

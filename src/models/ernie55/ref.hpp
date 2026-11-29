@@ -116,6 +116,35 @@ void hca_attention_ref(const Geometry& g, const HcaWeights& w, const HcaPrepared
 /// One HCA attention block over x[0..T) (post-attn_norm hidden states), returning out[0..T) (pre hc-post).
 std::vector<Vec> hca_forward(const Geometry& g, const HcaWeights& w, const std::vector<Vec>& x);
 
+/// The prepared attention inputs of one MLA-DSA layer: everything before the per-(token, head) attention
+/// core, flattened the way the CUDA kernel consumes it. Produced by mla_prepare.
+struct MlaPrepared {
+    Vec q_c;    ///< [T*q_lora] normalized query latent (drives gate + indexer queries)
+    Vec gate;   ///< [T*nh*v] sigmoid output gate
+    Vec q_abs;  ///< [T*nh*kv_lora] query with k_b absorbed, (t*nh + h)*kv_lora
+    Vec q_pe;   ///< [T*nh*rot] roped query rope part
+    Vec kv_c;   ///< [T*kv_lora] normed kv latent (K part 1 and V)
+    Vec k_pe;   ///< [T*rot] roped kv rope part (K part 2)
+    Vec ik;     ///< [T*idx_dim] indexer keys: LayerNorm + NEOX rope
+    Vec iq;     ///< [T*idx_heads*idx_dim] indexer queries, NEOX roped
+    Vec iw;     ///< [T*idx_heads] indexer head weights, scaled 1/sqrt(idx_dim*idx_heads)
+    int T = 0;
+};
+
+/// The pre-attention half of mla_forward: low-rank query, absorbed q, roped q_pe/k_pe, normed kv_c, gate,
+/// and the indexer inputs. Exposed so the kernel parity test can feed the CUDA cores exactly what the
+/// reference feeds its own.
+MlaPrepared mla_prepare(const Geometry& g, const MlaWeights& w, const std::vector<Vec>& x);
+
+/// One (token, head) of the MLA-DSA attention core: softmax-with-sink over j <= t of
+/// scale * (q_abs . kv_c[j] + q_pe . k_pe[j]), weighted sum of kv_c, then the per-head v_b rows of kv_b,
+/// written pre-VHA into out[v].
+void mla_attention_ref(const Geometry& g, const MlaWeights& w, const MlaPrepared& p, int t, int h,
+                       float* out);
+
+/// One lightning-indexer score: sum over heads of relu(iq[t][h] . ik[j]) * iw[t][h]. Caller checks j <= t.
+float mla_indexer_ref(const Geometry& g, const MlaPrepared& p, int t, int j);
+
 struct MlaResult {
     std::vector<Vec> out;          ///< [T][n_embd]
     std::vector<Vec> idx_scores;   ///< [T][T]: the lightning indexer scores, -inf above the diagonal
