@@ -55,9 +55,9 @@ def build_llama(ref, workdir):
     run(["git", "-C", src, "fetch", "origin"])
     run(["git", "-C", src, "checkout", ref])
     b = os.path.join(src, "build")
-    if not os.path.exists(os.path.join(b, "bin", "llama-cli")):
+    if not os.path.exists(os.path.join(b, "bin", "llama-tokenize")):
         run(["cmake", "-B", b, "-DGGML_CUDA=ON"], cwd=src)
-        run(["cmake", "--build", b, "--config", "Release", "-j", "--target", "llama-cli"], cwd=src)
+        run(["cmake", "--build", b, "--config", "Release", "-j", "--target", "llama-cli", "llama-tokenize"], cwd=src)
     return os.path.join(b, "bin", "llama-cli")
 
 
@@ -73,15 +73,29 @@ def llama_tokens(cli, model, prompt, n, adapter=None, lora_scale=None):
     return gen.strip()
 
 
-def basalt_tokens(basalt, pack, prompt, n, adapter=None, lora_scale=None):
-    # TODO: confirm this branch's CLI spelling on the built binary (basalt generate --help):
-    # the iteration-2 flags are --lora / --lora-scale on the qwen35 model's generate command.
-    cmd = [basalt, "generate", pack, "--prompt", prompt, "-n", str(n), "--temp", "0"]
+def llama_prompt_ids(tokenizer, model, prompt):
+    # basalt generate takes token IDs, not text: tokenize with llama.cpp's own tokenizer so both engines read one id list
+    out = run([tokenizer, "-m", model, "-p", prompt, "--ids", "--no-bos", "--log-disable"]).stdout
+    return [int(x) for x in out.strip().strip("[]").split(",") if x.strip()]
+
+
+def llama_gen_ids(cli, tokenizer, model, prompt, n, adapter=None, lora_scale=None):
+    # llama-cli prints text; re-tokenize it so both engines compare as id lists (a round trip can merge or split a
+    # token at the seam, so treat a one-token disagreement at the very end as noise, not drift)
+    return llama_prompt_ids(tokenizer, model, llama_tokens(cli, model, prompt, n, adapter, lora_scale))
+
+
+def basalt_tokens(basalt, pack, ids, n, adapter=None, lora_scale=None):
+    # verified against src/program/cli/help.cpp and generate/adapter.cpp (iteration 4): the CLI is
+    # `basalt generate --model FILE --tokens "1,2,3" --max-new N [--lora F --lora-scale S]`, greedy by default,
+    # and each generated token prints as a line "T <id>" on stdout (other lines are PP/R/timing noise).
+    cmd = [basalt, "generate", "--model", pack, "--tokens", ",".join(map(str, ids)), "--max-new", str(n), "--greedy"]
     if adapter:
         cmd += ["--lora", adapter]
         if lora_scale is not None:
             cmd += ["--lora-scale", str(lora_scale)]
-    return run(cmd).stdout.strip()
+    out = run(cmd).stdout
+    return [int(l.split()[1]) for l in out.splitlines() if l.startswith("T ")]
 
 
 def common_prefix(a, b):
@@ -104,18 +118,20 @@ def main():
     a = ap.parse_args()
     os.makedirs(a.workdir, exist_ok=True)
     cli = build_llama(a.llama_ref, a.workdir)
+    tokenizer = os.path.join(os.path.dirname(cli), "llama-tokenize")
 
     report = []
     for i, p in enumerate(PROMPTS):
-        lb = llama_tokens(cli, a.llama_base, p, a.tokens)
-        la = llama_tokens(cli, a.llama_base, p, a.tokens, a.adapter, a.lora_scale)
-        bb = basalt_tokens(a.basalt, a.basalt_pack, p, a.tokens)
-        ba = basalt_tokens(a.basalt, a.basalt_pack, p, a.tokens, a.adapter, a.lora_scale)
+        ids = llama_prompt_ids(tokenizer, a.llama_base, p)
+        lb = llama_gen_ids(cli, tokenizer, a.llama_base, p, a.tokens)
+        la = llama_gen_ids(cli, tokenizer, a.llama_base, p, a.tokens, a.adapter, a.lora_scale)
+        bb = basalt_tokens(a.basalt, a.basalt_pack, ids, a.tokens)
+        ba = basalt_tokens(a.basalt, a.basalt_pack, ids, a.tokens, a.adapter, a.lora_scale)
         row = {
             "prompt": i,
-            "adapted_common_chars": common_prefix(la, ba),
-            "adapted_len_min": min(len(la), len(ba)),
-            "base_drift_chars": common_prefix(lb, bb),
+            "adapted_common_tokens": common_prefix(la, ba),
+            "adapted_len_min_tokens": min(len(la), len(ba)),
+            "base_common_tokens": common_prefix(lb, bb),
             "llama_adapter_changed_output": la != lb,
             "basalt_adapter_changed_output": ba != bb,
         }
@@ -124,7 +140,7 @@ def main():
     out = os.path.join(a.workdir, "parity-report.json")
     with open(out, "w") as f:
         json.dump({"llama_ref": a.llama_ref, "tokens": a.tokens, "lora_scale": a.lora_scale, "rows": report}, f, indent=2)
-    ok = all(r["adapted_common_chars"] == r["adapted_len_min"] for r in report)
+    ok = all(r["adapted_common_tokens"] == r["adapted_len_min_tokens"] for r in report)
     changed = all(r["llama_adapter_changed_output"] and r["basalt_adapter_changed_output"] for r in report)
     print(f"report: {out}")
     print(f"greedy exact-match on all {len(report)} prompts: {ok}; adapter moved both engines on all: {changed}")
