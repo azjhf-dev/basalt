@@ -7,9 +7,11 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <map>
 #include <mutex>
+#include <utility>
 
 #include "basalt/log.hpp"
 
@@ -119,30 +121,43 @@ struct Plan {
     int tiles = 0, ks = 1, cps = 0, nchunks = 0, grid = 1;
 };
 
+std::atomic<int> plan_dev{-1};   // plan_device
+
+// the SM count of the device that plans (plan_device's, else the current one)
 int sm_count() {
-    static int n = [] {
-        int dev = 0, v = 0;
-        cudaGetDevice(&dev);
-        cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev);
-        return v > 0 ? v : 1;
-    }();
-    return n;
+    static std::mutex mu;
+    static std::map<int, int> known;
+    int dev = plan_dev.load(std::memory_order_relaxed);
+    if (dev < 0) cudaGetDevice(&dev);
+    std::lock_guard<std::mutex> lock(mu);
+    const auto it = known.find(dev);
+    if (it != known.end()) return it->second;
+    int v = 0;
+    cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev);
+    return known[dev] = v > 0 ? v : 1;
 }
 
-// blocks of k that fit on the device at once (its smem allowance raised first)
+// blocks of k that fit on the planning device at once: its blocks per SM (the same on every card of the architecture,
+// read on the current one after raising the kernel's smem allowance there) times the planning device's SMs
 int resident(const Kernel& k) {
     static std::mutex mu;
-    static std::map<const void*, int> known;
-    std::lock_guard<std::mutex> lock(mu);
-    const auto it = known.find((const void*) k.fn);
-    if (it != known.end()) return it->second;
-    cudaFuncSetAttribute(k.fn, cudaFuncAttributeMaxDynamicSharedMemorySize, k.smem);
+    static std::map<std::pair<int, const void*>, int> known;   // per device and kernel: blocks per SM
+    int dev = 0;
+    cudaGetDevice(&dev);
     int per_sm = 0;
-    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, k.fn, k.threads, k.smem);
-    check("window gemm: occupancy");
-    const int r = std::max(1, per_sm) * sm_count();
-    known[(const void*) k.fn] = r;
-    return r;
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        const auto it = known.find({dev, (const void*) k.fn});
+        if (it != known.end()) {
+            per_sm = it->second;
+        } else {
+            cudaFuncSetAttribute(k.fn, cudaFuncAttributeMaxDynamicSharedMemorySize, k.smem);
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, k.fn, k.threads, k.smem);
+            check("window gemm: occupancy");
+            per_sm = known[{dev, (const void*) k.fn}] = std::max(1, per_sm);
+        }
+    }
+    return per_sm * sm_count();
 }
 
 // An F8 call's warps per block (its K slices), from its shapes alone: more slices when its 16-row tiles are few
@@ -162,9 +177,11 @@ const Kernel& kernel_for(const Call& c, int nt) {
     return swiglu ? detail::nvfp4_swiglu(nt) : detail::nvfp4(nt);
 }
 
-// The slice count from the call's shapes and the device alone (the T = 1..8 kernel's residency for every T): the fewest
-// rounds of items over the resident blocks times the chunks an item streams, plus its share of the slices' sums.
-Plan plan_for(const Call& c) {
+// The slice count from the call's shapes, its row groups and the device alone (the T = 1..8 kernel's residency for every
+// T): the fewest rounds of items over the resident blocks times the chunks an item streams, plus its share of the slices'
+// sums.  A call of several groups takes no more slices than one group would (its workspace), so its rows' bits are those
+// of any call of as many groups.
+Plan plan_for(const Call& c, int groups = 1) {
     Plan p;
     p.k = &kernel_for(c, 1);
     const int nm = p.k->nm, rs = p.k->rs;
@@ -181,11 +198,12 @@ Plan plan_for(const Call& c) {
     const int64_t R = resident(*p.k);
     const int cb = c.fmt == Format::Q8 ? p.k->ch : c.fmt == Format::Bf16 ? 2 * p.k->ch : p.k->ch / 2;   // weight bytes per row per chunk
     const double sums = 1.0 + 64.0 / cb;   // an item's fixed cost in chunks: its pipeline turn and its slice's sums
+    const int ks_max = groups > 1 ? plan_for(c).ks : std::min(p.nchunks, 64);
     double best = 1e30;
-    for (int ks = 1; ks <= std::min(p.nchunks, 64); ++ks) {
+    for (int ks = 1; ks <= ks_max; ++ks) {
         const int cps = (p.nchunks + ks - 1) / ks, kse = (p.nchunks + cps - 1) / cps;
         if (kse != ks) continue;
-        const int64_t items = (int64_t) p.tiles * kse;
+        const int64_t items = (int64_t) p.tiles * kse * groups;
         // plus the tile's last block's walk over the slices' sums, about a quarter chunk a slice at 16 rows (40 slices
         // of a 256-row matrix cost 15.7 us at T = 16 against 7.7 at 10)
         const double tail = kse > 1 ? 0.25 * kse : 0.0;
@@ -196,7 +214,7 @@ Plan plan_for(const Call& c) {
             p.cps = cps;
         }
     }
-    p.grid = (int) std::min<int64_t>((int64_t) p.tiles * p.ks, R);
+    p.grid = (int) std::min<int64_t>((int64_t) p.tiles * p.ks * groups, R);
     return p;
 }
 
@@ -250,6 +268,8 @@ void norm_pack(const uint16_t* x, const float* w, float eps, int64_t K, int T, v
     check("window gemm: norm_pack");
 }
 
+void plan_device(int device) { plan_dev.store(device, std::memory_order_relaxed); }
+
 void workspace_need(const Call& c, std::size_t& partial_floats, std::size_t& tickets) {
     const Plan p = plan_for(c);
     partial_floats = p.ks > 1 ? (size_t) p.ks * kRows * part_rows(c) : 0;
@@ -258,20 +278,22 @@ void workspace_need(const Call& c, std::size_t& partial_floats, std::size_t& tic
 
 void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stream) {
     if (T <= 0) return;
-    if (T > kRows) refuse("more rows than a window holds", c);
+    const int groups = (T + kRows - 1) / kRows;
+    if (groups > 1 && c.fmt == Format::F8) refuse("an FP8 product of more rows than a window holds", c);
+    const Plan p = plan_for(c, groups);
     if (c.n < 1 || c.n > kMaxMatrices || (c.epi == Epilogue::SwiGLU && (c.n != 2 || c.m[1].rows != c.m[0].rows)))
         refuse("matrices", c);
     if (c.act_out && c.epi != Epilogue::SwiGLU) refuse("bf16 rows out of a product other than SwiGLU", c);
-    const Plan p = plan_for(c);
     if (c.K % p.k->ch != 0) refuse("K is not a multiple of the chunk", c);
     for (int i = 0; i < c.n; ++i) {
         if (((uintptr_t) c.m[i].w & 15) != 0) refuse("unaligned matrix", c);
         if (c.fmt == Format::Nvfp4 && c.m[i].rows % 128 != 0) refuse("NVFP4 rows not a multiple of 128", c);
+        if (c.m[i].row_scales && c.fmt != Format::F8) refuse("a scale per row on a matrix other than F8", c);
     }
     const int64_t pr = part_rows(c);
-    if (p.ks > 1 && ((size_t) p.ks * kRows * pr > ws.partial_floats || (size_t) p.tiles > ws.tickets_n))
+    if (p.ks > 1 && ((size_t) groups * p.ks * kRows * pr > ws.partial_floats || (size_t) groups * p.tiles > ws.tickets_n))
         refuse("workspace too small", c);
-    const Kernel& k = kernel_for(c, T > 16 ? 4 : T > 8 ? 2 : 1);   // 8-column tiles; a row's sums are the same in any
+    const Kernel& k = kernel_for(c, T > 32 ? 8 : T > 16 ? 4 : T > 8 ? 2 : 1);   // 8-column tiles; a row's sums are the same in any
     resident(k);   // its smem allowance
     Args a{};
     int t0 = 0;
@@ -281,6 +303,7 @@ void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stre
         a.sp[i] = c.m[i].scales ? c.m[i].scales : c.m[i].w + c.m[i].rows * (c.fmt == Format::Q8 ? c.K : c.K / 2);
         a.rows[i] = c.m[i].rows;
         a.scale[i] = c.m[i].scale;
+        a.row_scales[i] = c.m[i].row_scales;
         a.y[i] = c.m[i].y;
         a.y16[i] = c.m[i].y16;
         a.ld_y[i] = c.m[i].ld_y;
@@ -294,6 +317,7 @@ void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stre
     a.K = c.K;
     a.part_rows = pr;
     a.T = T;
+    a.groups = groups;
     a.tiles = p.tiles;
     a.ks = p.ks;
     a.cps = p.cps;
