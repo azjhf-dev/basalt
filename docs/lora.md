@@ -3,7 +3,7 @@
 Fork-only feature branch: `lora-adapter` on azjhf-dev/basalt. Nothing here is proposed upstream.
 Pinned base: jesdga95/basalt @ `d0f35a8f` (`git describe`: v0.5.7-157-gd0f35a8f, 2026-11-26).
 
-Status: **iteration 3 — the adapter is applied: device upload (attach_lora), the two factor products as CUDA kernels, and injection into every decode-window, batch-window and prompt-chunk path of the dense stack, plus the parity harness scaffold. Compiles and runs need Ash's 5090 (no local CUDA toolchain); the parity run gates iteration 4.**
+Status: **iteration 4 (planner accounting; the build, logit dump and parity run still wait on a CUDA box). Iteration 3 — the adapter is applied: device upload (attach_lora), the two factor products as CUDA kernels, and injection into every decode-window, batch-window and prompt-chunk path of the dense stack, plus the parity harness scaffold. Compiles and runs need Ash's 5090 (no local CUDA toolchain); the parity run gates iteration 4.**
 
 Upstream asks for this in jesdga95/basalt#418 (open since 2026-11-18, no maintainer reply):
 `--lora adapter.gguf --lora-scale 0.8`, multiple adapters, swap without reloading the base.
@@ -106,8 +106,10 @@ a thread per (row, n), fp32 accumulation, same ordering as `lora_apply_ref`. Inj
   the delta into the fused chunk kernels is an iteration-4+ perf item.
 - drafters (MTP / block): no adapter tensors, run the base weights as before (target verifies; output stays exact).
 
-The memory planner's figures (shared_bytes et al.) do not yet include the adapter (~0.9 GiB) and its scratch (~90
-MiB); plan with that headroom until they do.
+The memory planner counts the adapter (iteration 4): `dense::lora_bytes` (the F16 factors, ~0.9 GiB for the 27B
+super-adapter, plus ((kBatch + kChunk) x (hidden + rank)) fp32 scratch, ~90 MiB) is added to the qwen35 fit check
+(adapter.cpp `need_b`) and to the main card's `split_spec` fixed bytes. Not compiled here (no CUDA toolchain); a
+5090 build confirms it.
 
 ### Cost estimate
 
