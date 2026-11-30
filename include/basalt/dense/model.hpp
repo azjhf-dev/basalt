@@ -189,6 +189,9 @@ uint64_t session_layer_bytes(const Geometry& g, int il, int64_t max_context, int
 uint64_t session_host_bytes(const Geometry& g, int64_t max_context, int kv, int64_t kv_resident);
 /// Device bytes the model's shared scratch takes (with streaming, the VRAM copy a prompt chunk reads one layer's far cells from).
 uint64_t shared_bytes(const Geometry& g, int64_t max_context, int kv = 0, int64_t kv_resident = 0);
+/// Device bytes the run's LoRA adapter takes (`o.lora`: its F16 factors and the products' scratch, attach_lora); 0 without one.
+/// Counted by the planners next to shared_bytes: the adapter is ~0.9 GiB for the 27B super-adapter, plus ~90 MiB of scratch.
+uint64_t lora_bytes(const Geometry& g, const Options& o);
 /// Device bytes a session's block drafter keeps (its context ring and its window rows); 0 without one.
 uint64_t block_session_bytes(const Geometry& g, const BlockDrafter& bd);
 /// What a two-card layer split divides for `o` (its sessions, context and drafter): per layer its weights (`layer_weights`)

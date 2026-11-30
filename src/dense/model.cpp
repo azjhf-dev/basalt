@@ -1,6 +1,7 @@
 // src/dense/model.cpp - the dense stack's shared scratch and geometry checks.
 #include "basalt/core/device_copy.hpp"
 #include "internal.hpp"
+#include "basalt/dense/lora.hpp"
 
 #include "basalt/kernels/gdn_prompt.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
@@ -389,6 +390,12 @@ uint64_t shared_bytes(const Geometry& g, int64_t max_context, int kv, int64_t kv
     return window_bytes(g, BlockDrafter{}, max_context) + chunk_bytes(g) + stage + kv8 + (512ull << 20);
 }
 
+uint64_t lora_bytes(const Geometry& g, const Options& o) {
+    if (!o.lora) return 0;
+    // mirrors attach_lora: every pair's F16 factors, then ((kBatch + kChunk) rows) x (hidden + rank) fp32 of scratch
+    return o.lora->bytes() + ((uint64_t) kBatch + (uint64_t) kChunk) * ((uint64_t) g.n_embd + (uint64_t) o.lora->rank()) * 4;
+}
+
 uint64_t session_host_bytes(const Geometry& g, int64_t max_context, int kv, int64_t kv_resident) {
     return (uint64_t) (max_context - resident_cells(max_context, kv_resident)) * g.attn_layers() * cell_bytes(g, kv);
 }
@@ -430,7 +437,7 @@ model::SplitSpec split_spec(const Geometry& g, const Options& o, const BlockDraf
     const uint64_t slot_rest = session_bytes(g, o.max_context, mtp, o.kv_format(), o.kv_resident) - layers +
                                (o.drafter == Drafter::Block ? block_session_bytes(g, bd) : 0);
     const uint64_t scratch = shared_bytes(g, o.max_context, o.kv_format(), o.kv_resident);
-    s.fixed = {main_weights + scratch + slots * slot_rest + stage_main_bytes(g, bd),
+    s.fixed = {main_weights + scratch + lora_bytes(g, o) + slots * slot_rest + stage_main_bytes(g, bd),
                scratch + 2ull * kChunk * g.n_embd * 2};   // the second card: its own scratch and the landing residuals
     return s;
 }
