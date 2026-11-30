@@ -23,6 +23,8 @@ QFN_CONTEXT="${QFN_CONTEXT:-66661}"
 QFN_KV="${QFN_KV:-int8}"
 INKLING_CONTEXT="${INKLING_CONTEXT:-131072}"
 INKLING_KV="${INKLING_KV:-fp8}"
+INKLING_SPEC="${INKLING_SPEC:-8}"          # 16 for the Tenet pack (docs/models/tenet-inkling2-5060ti-replication.md)
+INKLING_VISION="${INKLING_VISION:-}"       # "dynamic" for the Tenet pack
 
 RAM_RESERVE_MIB="${RAM_RESERVE_MIB:-6144}" # per server, for the OS and the other server
 
@@ -79,10 +81,11 @@ taskset -c "$QFN_CPUS" "$BASALT" serve "$QFN_PACK" \
   > "$LOG_DIR/qfn-iq3s.log" 2>&1 &
 QFN_PID=$!
 
-echo "== starting Inkling 2 Mini on GPU $INKLING_GPU, http://$HOST:$INKLING_PORT (cpus $INKLING_CPUS, ctx $INKLING_CONTEXT, kv $INKLING_KV)"
+echo "== starting Inkling 2 Mini on GPU $INKLING_GPU, http://$HOST:$INKLING_PORT (cpus $INKLING_CPUS, ctx $INKLING_CONTEXT, kv $INKLING_KV, spec $INKLING_SPEC${INKLING_VISION:+, vision $INKLING_VISION})"
 taskset -c "$INKLING_CPUS" "$BASALT" serve "$INKLING_PACK" \
   --gpu "$INKLING_GPU" --host "$HOST" --port "$INKLING_PORT" \
   --max-context "$INKLING_CONTEXT" --kv "$INKLING_KV" \
+  --spec "$INKLING_SPEC" ${INKLING_VISION:+--vision "$INKLING_VISION"} \
   --pool-workers "$INKLING_POOL_WORKERS" --ram-reserve-mib "$RAM_RESERVE_MIB" \
   > "$LOG_DIR/inkling2.log" 2>&1 &
 INKLING_PID=$!

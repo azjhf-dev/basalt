@@ -92,3 +92,5 @@ shortage, lower its `--max-context` before lowering the reserves.
   base pack. `--spec 0` on either server turns drafting off.
 - For coding clients that send no reasoning effort to Inkling, set `"reasoning-effort": "low"` client-side
   (about a third fewer thinking tokens, per the r/LocalLLM 0.6.0 thread).
+- Inkling alternative for the 5060 Ti: the Tenet fine-tune pack (~103 tok/s decode reported) -
+  [tenet-inkling2-5060ti-replication](tenet-inkling2-5060ti-replication.md).
