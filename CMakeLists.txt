@@ -226,7 +226,7 @@ if(BASALT_MODEL_ERNIE55)
 # ERNIE 5.5 Flash Preview: adapter plus the hparams and tensor contract. The compute path is being built
 # kernel by kernel against the plain-CPU reference (ref.cpp); hca_attention.cu is the first one. MoE, mHC,
 # MultiMax and DSpark do not exist yet, so the adapter fails closed at load.
-add_library(model_ernie55 STATIC src/models/ernie55/adapter.cpp src/models/ernie55/pack.cpp src/models/ernie55/ref.cpp src/models/ernie55/kernels/hca_attention.cu src/models/ernie55/kernels/mla_attention.cu)
+add_library(model_ernie55 STATIC src/models/ernie55/adapter.cpp src/models/ernie55/pack.cpp src/models/ernie55/ref.cpp src/models/ernie55/tokenizer/pretok_ernie5.cpp src/models/ernie55/kernels/hca_attention.cu src/models/ernie55/kernels/mla_attention.cu)
 target_include_directories(model_ernie55 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories})
 target_link_libraries(model_ernie55 PUBLIC model core ${_gpu_runtime_target})
 if(BUILD_TESTING)
@@ -670,6 +670,10 @@ add_executable(tokenizer_test tests/program/tokenizer_test.cpp src/program/token
 if(BASALT_MODEL_DEEPSEEK41)
   target_sources(tokenizer_test PRIVATE src/models/deepseek41/tokenizer/pretok_joyai.cpp)
   target_compile_definitions(tokenizer_test PRIVATE BASALT_MODEL_DEEPSEEK41)
+endif()
+if(BASALT_MODEL_ERNIE55)
+  target_sources(tokenizer_test PRIVATE src/models/ernie55/tokenizer/pretok_ernie5.cpp)
+  target_compile_definitions(tokenizer_test PRIVATE BASALT_MODEL_ERNIE55)
 endif()
 target_include_directories(tokenizer_test PRIVATE include src src/program/tokenizer)
 target_compile_definitions(tokenizer_test PRIVATE _GLIBCXX_ASSERTIONS)

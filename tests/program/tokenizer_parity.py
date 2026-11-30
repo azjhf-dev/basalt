@@ -44,7 +44,12 @@ def corpus(tk, big):
             "!́?", "\n \n  \n   x", "x   \n", "x   ", "   ", "\t\t\t", "\r\r\n\n\r", " 　 x", "\u001c\u001d\u001e\u001f x",
             "​‌‍⁠ zero width", "﻿bom", "퟿￿".replace("￿", "�"),
             "\U0010ffff\U0001fffe", "1²Ⅰ٣ numbers", "a" * 63 + "b", "ab" * 40, "ab" * 100, "abc " * 300,
-            "word" * 1500, "你" * 400, "The quick brown fox " * 200]
+            "word" * 1500, "你" * 400, "The quick brown fox " * 200,
+            # the ernie5 digit rules: 510-chunks, the leading 1-2 of a triple-grouped run, plain triples
+            "1", "12", "123", "1234", "12345", "123456", "1234567", "12345678",
+            "1" * 509, "2" * 510, "3" * 511, "4" * 1020, "5" * 1021, "6" * 1022, "7" * 1530,
+            "9" * 600 + "abc" + "8" * 700, "123456789 " * 150, "١٢٣٤٥" * 300, "１２３４" * 200,
+            "a1b22c333d4444e55555", "x" + "0" * 2000]
     for i, s in enumerate(base):
         add("base%d" % i, s)
         add("base%d_sp" % i, s, True)

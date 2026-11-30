@@ -16,6 +16,9 @@
 #ifdef BASALT_MODEL_DEEPSEEK41
 #include "models/deepseek41/adapter.hpp"
 #endif
+#ifdef BASALT_MODEL_ERNIE55
+#include "models/ernie55/adapter.hpp"
+#endif
 namespace basalt::program::tokenizer { void pretok_qwen35(const char* text, size_t size, std::vector<size_t>& ends); }
 
 using basalt::program::Tokenizer;
@@ -26,6 +29,11 @@ using PreTok = void (*)(const char*, size_t, std::vector<size_t>&);
 constexpr PreTok kJoyai = basalt::models::deepseek41::pretok_joyai;
 #else
 constexpr PreTok kJoyai = nullptr;
+#endif
+#ifdef BASALT_MODEL_ERNIE55
+constexpr PreTok kErnie5 = basalt::models::ernie55::pretok_ernie5;
+#else
+constexpr PreTok kErnie5 = nullptr;
 #endif
 constexpr PreTok kQwen35 = basalt::program::tokenizer::pretok_qwen35;
 }  // namespace
@@ -122,7 +130,10 @@ int parity(const std::string& dir, const std::string& golden) {
     std::string err;
     const auto t0 = std::chrono::steady_clock::now();
     // the rule the pack names
-    const PreTok pre = read_all(dir + "/tokenizer.json").find("\"pre\": \"joyai-llm\"") != std::string::npos ? kJoyai : kQwen35;
+    const std::string tj = read_all(dir + "/tokenizer.json");
+    const PreTok pre = tj.find("\"pre\": \"joyai-llm\"") != std::string::npos   ? kJoyai
+                       : tj.find("\"pre\": \"ernie5\"") != std::string::npos ? kErnie5
+                                                                              : kQwen35;
     if (pre == nullptr) {
         std::fprintf(stderr, "the pre-tokenizer of this pack belongs to a model this build left out\n");
         return 1;
