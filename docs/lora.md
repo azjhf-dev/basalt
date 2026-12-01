@@ -3,7 +3,7 @@
 Fork-only feature branch: `lora-adapter` on azjhf-dev/basalt. Nothing here is proposed upstream.
 Pinned base: jesdga95/basalt @ `d0f35a8f` (`git describe`: v0.5.7-157-gd0f35a8f, 2026-11-26).
 
-Status: **iteration 4 (planner accounting; parity.py now drives the real `basalt generate --model --tokens ids --max-new` CLI and reads its `T <id>` lines, with llama-tokenize supplying shared prompt ids, whose flag spelling is unchecked until a llama.cpp build; the build, logit dump and parity run still wait on a CUDA box). Iteration 3 — the adapter is applied: device upload (attach_lora), the two factor products as CUDA kernels, and injection into every decode-window, batch-window and prompt-chunk path of the dense stack, plus the parity harness scaffold. Compiles and runs need Ash's 5090 (no local CUDA toolchain); the parity run gates iteration 4.**
+Status: **iteration 5 (per-position logit deltas: `--diag-logits` gained a self-describing header and parity.py a `logits` mode that diffs (adapted − base) log-probs per position against llama-perplexity's `--kl-divergence-base` dumps; flag spellings verified against the pinned llama.cpp tree; the build and parity run still wait on a CUDA box). Iteration 4 (planner accounting; parity.py drives the real `basalt generate --model --tokens ids --max-new` CLI and reads its `T <id>` lines, with llama-tokenize supplying shared prompt ids). Iteration 3 — the adapter is applied: device upload (attach_lora), the two factor products as CUDA kernels, and injection into every decode-window, batch-window and prompt-chunk path of the dense stack, plus the parity harness scaffold. Compiles and runs need Ash's 5090 (no local CUDA toolchain); the parity run gates iteration 4.**
 
 Upstream asks for this in jesdga95/basalt#418 (open since 2026-11-18, no maintainer reply):
 `--lora adapter.gguf --lora-scale 0.8`, multiple adapters, swap without reloading the base.
@@ -154,8 +154,18 @@ Reference implementation: llama.cpp at a pinned commit, serving the card's exact
    handful of code and prose prompts. The NVFP4/FP8 base will sit further from the evaluated BF16
    behavior than llama.cpp's Q8_0 base does (the card warns lower-bit quants drift); the delta
    comparison isolates our implementation from that known drift. Harness: `tools/lora/parity.py`
-   (builds llama.cpp at the pinned commit, runs both engines base and adapted, compares greedy
-   decodes and reported logits).
+   (builds llama.cpp at the pinned commit, runs both engines base and adapted). Two modes:
+   `tokens` compares greedy decodes (256 tokens) end to end; `logits` compares per-position
+   log-prob deltas — basalt dumps every prompt position's logits with `basalt generate
+   --diag-serial-prompt --diag-logits FILE` (a 16-byte `BSLOGIT1` header: magic, uint32 n_vocab,
+   uint32 0; then float32 rows of n_vocab, row i = logits after consuming token i), llama.cpp
+   dumps quantized log-probs with `llama-perplexity -c N -b N --chunks 1 --kl-divergence-base
+   FILE` (magic `_logits_`, n_ctx/n_vocab/n_chunk/tokens, then per scored position a row of
+   [scale:f32, min:f32][n_vocab uint16], logp = scale·q + min, clamped −16 below max). Only the
+   second half of perplexity's first window carries full context, so the mode compares positions
+   n_ctx/2..n_ctx−2 with n_ctx = ⌊len/2⌋; entries at llama.cpp's clamp floor are skipped. Hard
+   gate: the adapted engines' argmax agrees at every compared position; max/mean |Δerr| and the
+   base-vs-base drift are reported for context (thresholds land after the first real run).
 3. **Optional gold run:** PEFT merge on CPU (Ash's 128 GB box can hold BF16) for a couple of prompts
    as the outer anchor.
 
@@ -165,7 +175,9 @@ Reference implementation: llama.cpp at a pinned commit, serving the card's exact
 2. GGUF adapter loader + `--lora` / `--lora-scale` + CPU contract tests. Compile-checked only.
 3. Decode-window products (plain + batched windows) + parity harness scripts. Gate: first real run
    on Ash's RTX 5090.
-4. Prompt-chunk products, drafter-interaction measurements, perf numbers vs the estimate above.
+4. Planner accounting (`dense::lora_bytes` in the qwen35 fit check and split spec), parity.py
+   token mode, and the logit-delta path (the `--diag-logits` header and parity.py `logits` mode).
+   Gate: first real run on Ash's RTX 5090. Perf item still open: fused-chunk delta.
 5. Hot-swap / scale-at-runtime, dual-card stage support, docs and limits. Revisit multi-adapter.
 
 ## References

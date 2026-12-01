@@ -70,7 +70,10 @@ int fatal_start_error(const std::string& text) {
 }
 
 bool g_diag_serial_prompt = false;   // --diag-serial-prompt
-std::FILE* g_diag_logits = nullptr;  // --diag-logits FILE: each decoded row's logits (the serial prompt and the last prompt token)
+// --diag-logits FILE: a 16-byte header ("BSLOGIT1", uint32 n_vocab, uint32 0), then float32 rows of n_vocab
+// logits, one per decoded row (with --diag-serial-prompt every prompt token's row precedes them; without it, the
+// last prompt token's row does). tools/lora/parity.py's logits mode reads this.
+std::FILE* g_diag_logits = nullptr;
 int64_t g_n_vocab = 0;
 
 /// A picture's embedding block, placed before the prompt token at `at`.
@@ -363,6 +366,13 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
         if (!err.empty()) return fatal_start_error(err);
         const basalt::model::ModelDesc desc = adapter->describe(model_gguf);
         g_n_vocab = desc.n_vocab;
+        if (g_diag_logits) {   // the header, before any row lands
+            const char magic[8] = {'B', 'S', 'L', 'O', 'G', 'I', 'T', '1'};
+            const uint32_t nv = (uint32_t) g_n_vocab, zero = 0;
+            std::fwrite(magic, 1, 8, g_diag_logits);
+            std::fwrite(&nv, sizeof(nv), 1, g_diag_logits);
+            std::fwrite(&zero, sizeof(zero), 1, g_diag_logits);
+        }
         basalt::model::Started started;
         const basalt::core::GpuLeftRunningExit left_running;
         basalt::model::LoadRequest lreq;
