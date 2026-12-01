@@ -435,3 +435,10 @@ to 8.0. FFmpeg is Copyright (c) the FFmpeg developers and is licensed under the
 GNU Lesser General Public License version 2.1 or later
 (https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html); some optional parts
 of an FFmpeg build are under the GPL.
+
+================================================================================
+ERNIE 5.5 Flash Preview chat encoding (https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview), in
+serve/models/ernie55_encoding.py
+================================================================================
+
+Copyright (c) 2026 Baidu. Licensed under the Apache License, Version 2.0, reproduced above.

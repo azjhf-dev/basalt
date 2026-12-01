@@ -95,13 +95,31 @@ public:
 
     model::TokenizerSpec tokenizer_spec() const override { return {"tokenizer.ggml.tokens", "ernie5"}; }
 
-    // The chat/tool dialect and the C++ pre-tokenizer land with the tokenizer stage. Until then the model
-    // cannot load, so these are never exercised.
-    program::grammar::ToolForm tool_form() const override { return {}; }
-    PreTokenizer pretokenizer() const override { return {"ernie5", nullptr}; }
+    // The serve dialect is serve/models/ernie55.py on ERNIE's own encoder (serve/models/ernie55_encoding.py):
+    // <ernie:tool_call> holding <invoke name="N"> elements whose <parameter name="P"> values carry no type
+    // marker; the tool schema decides text vs JSON, so param_mid_text and param_mid_value are the same.
+    program::grammar::ToolForm tool_form() const override {
+        program::grammar::ToolForm f;
+        f.call_open = "<ernie:tool_call>\n";
+        f.call_close = "\n</ernie:tool_call>";
+        f.fn_open = "<invoke name=\"";
+        f.fn_mid = "\">";
+        f.fn_close = "</invoke>";
+        f.param_open = "<parameter name=\"";
+        f.param_mid_text = f.param_mid_value = "\">";
+        f.param_close = "</parameter>";
+        f.text_end = "</parameter>";
+        f.calls_share_block = true;
+        f.trigger = "<ernie:tool_call>";
+        return f;
+    }
+    PreTokenizer pretokenizer() const override { return {"ernie5", pretok_ernie5}; }
     int max_expert_cards() const override { return 1; }
     const char* model_name() const override { return "ERNIE-5.5-Flash-Preview"; }
-    model::TokenNames token_names() const override { return {}; }
+    model::TokenNames token_names() const override {
+        return {{"<|ernie:im_end|>", "<|ERNIE_MASK|>"}, "<|ernie:im_start|>", "<|image@placeholder|>",
+                "<|video@placeholder|>", "assistant"};
+    }
 };
 
 }  // namespace
