@@ -1,3 +1,9 @@
+> **Fork branch `rebase-0.6.0/fix-qwen4exp-mmq-preload` (azjhf-dev/basalt).** The 5090 + 5060 Ti dual-card prefill/decode
+> OOM fix (MMQ tiles loaded at start, per-device stream-k scratch warmed at start, 192 MiB peer-reserve warning),
+> re-applied on upstream jesdga95/basalt `v0.6.0` (111b050dac1f, 2026-11-28; was on v0.5.5). `.github` kept at the fork
+> base (token has no workflow scope). Fork-only; nothing is sent upstream. Compile-checked on CPU only, not built with CUDA
+> and not run on a GPU: needs the 5090 + 5060 Ti box for the 262K / 512K @ `--peer-reserve-mib 128` check.
+
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-lockup-dark.png"><img src="assets/basalt-lockup-light.png" alt="Basalt" width="480"></picture></p>
 
 Basalt is a local inference engine for large language models: **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash**, **Qwen3.8-27B**, **Hy4-flash**, **Inkling 2 Mini**, **ERNIE-5.5-Flash** and **Gemma 4**. It runs
