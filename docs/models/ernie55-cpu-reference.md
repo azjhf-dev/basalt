@@ -60,7 +60,7 @@ Two load-bearing assumptions stay flagged until a parity run against real weight
 Both are isolated in one function each (`hca_forward`'s compressor block, `mla_forward`'s absorb step), so a
 parity failure on real weights is a small, local fix.
 
-Still not done: full-stack forward (embeddings, MoE, mHC, MultiMax, LM head), the C++ pre-tokenizer, the
+Still not done: full-stack forward (embeddings and LM head; mHC-4, latent MoE + SiTU and MultiMax landed in iteration 10, see ernie55-moe-mhc-multimax.md), the C++ pre-tokenizer, the
 serve dialect, tier/cache sizing, and every kernel. No generated tokens, no speed numbers.
 
 ## Next gate

@@ -125,9 +125,11 @@ class TinyCheckpoint:
             add_bf16(pre + "block_sparse_moe.latent_norm.weight", (LAT,))
             add_fp8(pre + "block_sparse_moe.fc1_latent_proj.weight", LAT, H)
             add_fp8(pre + "block_sparse_moe.fc2_latent_proj.weight", H, LAT)
-            add_fp8(pre + "block_sparse_moe.shared_experts.w1.weight", FF, LAT)
-            add_fp8(pre + "block_sparse_moe.shared_experts.w3.weight", FF, LAT)
-            add_fp8(pre + "block_sparse_moe.shared_experts.w2.weight", LAT, FF)
+            # the shared expert runs on the token x (H), not the latent: the real checkpoint's w1/w3 are
+            # [ff, H] and w2 [H, ff] (verified against the HF safetensors headers, iteration 10)
+            add_fp8(pre + "block_sparse_moe.shared_experts.w1.weight", FF, H)
+            add_fp8(pre + "block_sparse_moe.shared_experts.w3.weight", FF, H)
+            add_fp8(pre + "block_sparse_moe.shared_experts.w2.weight", H, FF)
             for e in range(NE):
                 for r, (rows, cols) in (("w1", (FF, LAT)), ("w3", (FF, LAT)), ("w2", (LAT, FF))):
                     codes, scales, _, _ = mxfp4_tensor(rng, rows, cols)

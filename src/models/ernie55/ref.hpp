@@ -154,4 +154,90 @@ struct MlaResult {
 /// indexer scores are returned for inspection regardless.
 MlaResult mla_forward(const Geometry& g, const MlaWeights& w, const std::vector<Vec>& x);
 
+// ------------------------------------------------------------ mHC-4 hyper-connections
+
+/// The hyper-connection weights of one block (attn or ffn) or of the trunk head. fn is the mapping
+/// projection [n_mix][4*n_embd] (n_mix 24 at a block, 4 at the head), scale the (pre, post, res) alphas
+/// (one entry at the head, broadcast), base the additive bias [n_mix].
+struct HcWeights {
+    Mat fn;
+    Vec scale;
+    Vec base;
+};
+
+bool load_hc(const std::string& path, const Pack& p, int layer, bool attn, HcWeights& w, std::string& err);
+bool load_hc_head(const std::string& path, const Pack& p, HcWeights& w, std::string& err);
+
+/// The per-token mHC mixes. flat = concat(streams) [4H]; the block form divides after the projection (the
+/// ERNIE variant): mixes = (fn @ flat) / (sqrt(mean(flat^2)) + rms_eps). pre = sigmoid(m[0:4]*scale[0] +
+/// base[0:4]) + hc_eps; post = 2*sigmoid(m[4:8]*scale[1] + base[4:8]); comb is the Sinkhorn
+/// doubly-stochastic projection of m[8:24]*scale[2] + base[8:24]. comb[src*4 + dst].
+struct HcMixes {
+    Vec pre;   ///< [4]
+    Vec post;  ///< [4]
+    Vec comb;  ///< [16]
+};
+
+HcMixes hc_mixes(const Geometry& g, const HcWeights& w, const std::vector<Vec>& streams);
+
+/// In-place Sinkhorn on a positive 4x4 matrix m[src*4 + dst]: softmax over dst per src and +eps happen in
+/// hc_mixes; this runs one normalization over src per dst, then iters-1 rounds of (over dst per src, over
+/// src per dst), eps added to every sum. Exposed for tests.
+void sinkhorn(Vec& m, int iters, float eps);
+
+/// The block input: sum_s pre[s] * streams[s].
+Vec hc_combine_pre(const std::vector<Vec>& streams, const Vec& pre);
+
+/// The block output folded back into 4 streams: out[dst] = x*post[dst] + sum_src residual[src] *
+/// comb[src*4 + dst].
+std::vector<Vec> hc_post_combine(const Vec& x, const std::vector<Vec>& residual, const Vec& post,
+                                 const Vec& comb);
+
+/// The trunk head: one [4][4H] projection over a standard rms-normed flat (rsqrt(mean + rms_eps), unlike
+/// the block form), pre = sigmoid(mixes*scale[0] + base) + hc_eps, out = sum_s pre[s] * streams[s].
+Vec hc_head(const Geometry& g, const HcWeights& w, const std::vector<Vec>& streams);
+
+/// Mean of the 4 streams (the residual handed to each block's hc_post).
+Vec hc_mean(const std::vector<Vec>& streams);
+
+// ------------------------------------------------------------ latent MoE + SiTU
+
+/// SiTU piece on the gate: beta * tanh(v / beta) * sigmoid(v).
+float situ_gate(float v, float beta);
+/// SiTU piece on the up projection: lb * tanh(v / lb) (plain identity when lb <= 0).
+float situ_up(float v, float lb);
+
+struct MoeWeights {
+    Mat gate_inp;     ///< [2*n_expert][n_embd]: two stacked sigmoid routers
+    Vec probs_b;      ///< [n_expert] correction bias (selection only)
+    Vec exp_scale;    ///< [n_expert] per-expert scale
+    Mat latent_down;  ///< [latent][n_embd]
+    Vec latent_norm;  ///< [latent]
+    Mat latent_up;    ///< [n_embd][latent]
+    Mat sh_gate;      ///< [n_ff_exp][n_embd] shared expert (on the token x, not the latent)
+    Mat sh_up;        ///< [n_ff_exp][n_embd]
+    Mat sh_down;      ///< [n_embd][n_ff_exp]
+};
+
+bool load_moe(const std::string& path, const Pack& p, int layer, MoeWeights& w, std::string& err);
+
+/// Reads expert e's role matrix (0 gate, 1 up, 2 down) of MoE layer `moe_index` (index into Pack::experts)
+/// from the pack's experts section, dequantized [out][in].
+bool read_expert(const std::string& path, const Pack& p, int moe_index, int e, int role, Mat& out,
+                 std::string& err);
+
+/// One token through the latent MoE + shared expert: probs = sigmoid(r0 @ x) + sigmoid(r1 @ x); the n_used
+/// highest probs + probs_b are selected; w_e = probs[e]*exp_scale[e]/clamp(sum_selected probs, 1e-20);
+/// routed = latent_down @ x; per selected expert y = w2 @ (situ_gate(w1 @ routed) * situ_up(w3 @ routed));
+/// moe = latent_up @ rmsnorm(sum w_e*y, latent_norm); out = moe + sh_down @ (situ_gate(sh_gate @ x) *
+/// situ_up(sh_up @ x)).
+Vec moe_forward(const Geometry& g, const std::string& path, const Pack& p, int moe_index,
+                const MoeWeights& w, const Vec& x, std::string& err);
+
+// ------------------------------------------------------------ MultiMax
+
+/// l + t0*relu(r0-l) + t1*relu(l-r1) + t2*relu(r2-l)^2 + t3*relu(l-r3)^2 with r = g.multimax[0:4],
+/// t = g.multimax[4:8].
+Vec multimax(const Geometry& g, const Vec& logits);
+
 }  // namespace basalt::models::ernie55::ref

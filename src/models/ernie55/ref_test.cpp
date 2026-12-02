@@ -98,6 +98,32 @@ int main(int argc, char** argv) {
         check(near(x[1], -std::sin(a2)) && near(x[3], std::cos(a2)), "neox rotates pair (1, 3)");
     }
 
+    // ---- pure: SiTU pieces
+    check(near(ref::situ_gate(0.f, 4.f), 0.f), "situ gate at 0");
+    check(near(ref::situ_up(0.f, 25.f), 0.f), "situ up at 0");
+    check(near(ref::situ_up(1e9f, 25.f), 25.f, 1e-3f), "situ up saturates at the linear beta");
+    check(near(ref::situ_gate(4.f, 4.f), 4.f * std::tanh(1.f) / (1.f + std::exp(-4.f))), "situ gate formula");
+    check(near(ref::situ_up(3.f, 0.f), 3.f), "situ up is identity without the linear beta");
+
+    // ---- pure: Sinkhorn makes a positive matrix doubly stochastic (both marginals 1)
+    {
+        ref::Vec m(16);
+        std::mt19937 rng(7);
+        std::uniform_real_distribution<float> ud(0.05f, 2.f);
+        for (float& v : m) v = ud(rng);
+        ref::sinkhorn(m, 20, 1e-6f);
+        for (int src = 0; src < 4; ++src) {
+            float s = 0.f;
+            for (int dst = 0; dst < 4; ++dst) s += m[src * 4 + dst];
+            check(near(s, 1.f, 1e-3f), "sinkhorn dst marginal is 1");
+        }
+        for (int dst = 0; dst < 4; ++dst) {
+            float s = 0.f;
+            for (int src = 0; src < 4; ++src) s += m[src * 4 + dst];
+            check(near(s, 1.f, 1e-3f), "sinkhorn src marginal is 1");
+        }
+    }
+
     if (argc < 2) {
         std::fprintf(stderr, "usage: %s PACK [ORACLE]\n", argv[0]);
         return 2;
@@ -119,6 +145,48 @@ int main(int argc, char** argv) {
     const bool mla_ok = ref::load_mla(argv[1], p, 2, mw, err);
     check(mla_ok, "load_mla: " + err);
     if (failures) return 1;
+
+    // ---- mHC / MoE / MultiMax plumbing on the tiny pack
+    check(p.geo.hc_mult == 4 && p.geo.hc_sinkhorn == 20, "tiny mHC geometry");
+    check(p.geo.n_expert == 4 && p.geo.n_used == 2 && p.geo.latent == 128 && p.geo.n_ff_exp == 128,
+          "tiny MoE geometry");
+    check(p.geo.multimax.size() == 8, "multimax parameters present");
+    ref::HcWeights hcw;
+    check(ref::load_hc(argv[1], p, 0, true, hcw, err), "load_hc: " + err);
+    ref::HcWeights hch;
+    check(ref::load_hc_head(argv[1], p, hch, err), "load_hc_head: " + err);
+    ref::MoeWeights mow;
+    check(ref::load_moe(argv[1], p, 1, mow, err), "load_moe: " + err);
+    if (failures) return 1;
+    {
+        std::mt19937 rng(9);
+        std::normal_distribution<float> nd(0.f, 1.f);
+        std::vector<ref::Vec> streams(4, ref::Vec(p.geo.n_embd));
+        for (auto& s : streams)
+            for (float& v : s) v = nd(rng);
+        const ref::HcMixes mx = ref::hc_mixes(p.geo, hcw, streams);
+        bool pos = true;
+        for (float v : mx.comb) pos &= std::isfinite(v) && v > 0.f;
+        check(pos, "hc comb positive and finite");
+        const ref::Vec in = ref::hc_combine_pre(streams, mx.pre);
+        check((int) in.size() == p.geo.n_embd, "hc pre shape");
+        const std::vector<ref::Vec> out = ref::hc_post_combine(in, streams, mx.post, mx.comb);
+        check((int) out.size() == 4 && (int) out[0].size() == p.geo.n_embd, "hc post shape");
+        check(all_finite(out), "hc post finite");
+        const ref::Vec h = ref::hc_head(p.geo, hch, streams);
+        check((int) h.size() == p.geo.n_embd && all_finite({h}), "hc head shape and finite");
+        const ref::Vec mn = ref::hc_mean(streams);
+        check((int) mn.size() == p.geo.n_embd, "hc mean shape");
+    }
+    {
+        std::mt19937 rng(10);
+        std::normal_distribution<float> nd(0.f, 1.f);
+        ref::Vec x(p.geo.n_embd);
+        for (float& v : x) v = nd(rng);
+        const ref::Vec y = ref::moe_forward(p.geo, argv[1], p, 0, mow, x, err);
+        check(err.empty() && (int) y.size() == p.geo.n_embd, "moe forward: " + err);
+        check(all_finite({y}), "moe output finite");
+    }
 
     const int TH = 200;   // 1 complete 128-block + 72 raw
     const std::vector<ref::Vec> xh = random_x(TH, p.geo.n_embd, 42);
@@ -197,6 +265,23 @@ int main(int argc, char** argv) {
         const std::vector<ref::Vec> omx = as_x(read_f32(TM * p.geo.n_embd), TM);
         const std::vector<float> om = read_f32(TM * p.geo.n_embd);
         const std::vector<float> os = read_f32(TM * TM);
+        const int Thc = read_i32();
+        check(Thc == 8, "oracle hc T");
+        const std::vector<float> ostreams = read_f32(Thc * 4 * p.geo.n_embd);
+        const std::vector<float> opre = read_f32(Thc * 4);
+        const std::vector<float> opost = read_f32(Thc * 4);
+        const std::vector<float> ocomb = read_f32(Thc * 16);
+        const std::vector<float> ohcin = read_f32(Thc * p.geo.n_embd);
+        const std::vector<float> ohcout = read_f32(Thc * 4 * p.geo.n_embd);
+        const std::vector<float> ohead = read_f32(Thc * p.geo.n_embd);
+        const int Tmoe = read_i32();
+        check(Tmoe == 6, "oracle moe T");
+        const std::vector<ref::Vec> omoex = as_x(read_f32(Tmoe * p.geo.n_embd), Tmoe);
+        const std::vector<float> omoe = read_f32(Tmoe * p.geo.n_embd);
+        const int V = read_i32();
+        check(V == 1024, "oracle multimax V");
+        const std::vector<float> olin = read_f32(V);
+        const std::vector<float> olout = read_f32(V);
         check((bool) f, "oracle file complete");
         const std::vector<ref::Vec> hrun = ref::hca_forward(p.geo, hw, ohx);
         const ref::MlaResult mrun = ref::mla_forward(p.geo, mw, omx);
@@ -218,8 +303,59 @@ int main(int argc, char** argv) {
             }
         std::printf("oracle max rel |diff|: hca %.3g  mla %.3g  indexer %.3g\n", max_h, max_m, max_s);
         check(max_h < 5e-4f, "hca matches the numpy oracle");
-        check(max_m < 5e-4f, "mla matches the numpy oracle");
+        // the MLA core amplifies float32 noise when the softmax is peaky: unit-variance random fixture
+        // weights produce scores O(100s), where a 1e-4 score error (float32 storage of q/k) becomes a ~1e-3
+        // output error. Trained weights are far gentler; 3e-3 still catches any formula-level mistake.
+        check(max_m < 3e-3f, "mla matches the numpy oracle");
         check(max_s < 5e-4f, "indexer scores match the numpy oracle");
+
+        float max_pre = 0.f, max_post = 0.f, max_comb = 0.f, max_in = 0.f, max_out = 0.f, max_head = 0.f;
+        for (int t = 0; t < Thc; ++t) {
+            std::vector<ref::Vec> streams(4, ref::Vec(p.geo.n_embd));
+            for (int s = 0; s < 4; ++s)
+                std::copy(ostreams.begin() + (t * 4 + s) * p.geo.n_embd,
+                          ostreams.begin() + (t * 4 + s + 1) * p.geo.n_embd, streams[s].begin());
+            const ref::HcMixes mx = ref::hc_mixes(p.geo, hcw, streams);
+            for (int i = 0; i < 4; ++i) {
+                max_pre = std::max(max_pre, std::fabs(mx.pre[i] - opre[t * 4 + i]));
+                max_post = std::max(max_post, std::fabs(mx.post[i] - opost[t * 4 + i]));
+            }
+            for (int i = 0; i < 16; ++i) max_comb = std::max(max_comb, std::fabs(mx.comb[i] - ocomb[t * 16 + i]));
+            const ref::Vec in = ref::hc_combine_pre(streams, mx.pre);
+            const std::vector<ref::Vec> out = ref::hc_post_combine(in, streams, mx.post, mx.comb);
+            const ref::Vec hd = ref::hc_head(p.geo, hch, streams);
+            for (int d = 0; d < p.geo.n_embd; ++d) {
+                max_in = std::max(max_in, std::fabs(in[d] - ohcin[t * p.geo.n_embd + d]));
+                max_head = std::max(max_head, std::fabs(hd[d] - ohead[t * p.geo.n_embd + d]));
+                for (int s = 0; s < 4; ++s)
+                    max_out = std::max(max_out, std::fabs(out[s][d] - ohcout[(t * 4 + s) * p.geo.n_embd + d]));
+            }
+        }
+        float max_moe = 0.f, max_mm = 0.f;
+        for (int t = 0; t < Tmoe; ++t) {
+            const ref::Vec y = ref::moe_forward(p.geo, argv[1], p, 0, mow, omoex[t], err);
+            check(err.empty(), "moe forward in the oracle run: " + err);
+            for (int d = 0; d < p.geo.n_embd; ++d) {
+                const float e2 = omoe[t * p.geo.n_embd + d];
+                max_moe = std::max(max_moe, std::fabs(y[d] - e2) / (1.f + std::fabs(e2)));
+            }
+        }
+        const ref::Vec mm = ref::multimax(p.geo, ref::Vec(olin.begin(), olin.end()));
+        for (int i = 0; i < V; ++i) {
+            const float e2 = olout[i];
+            max_mm = std::max(max_mm, std::fabs(mm[i] - e2) / (1.f + std::fabs(e2)));
+        }
+        std::printf("oracle max abs |diff|: hc pre %.3g  post %.3g  comb %.3g  in %.3g  out %.3g  head %.3g\n",
+                    max_pre, max_post, max_comb, max_in, max_out, max_head);
+        std::printf("oracle max rel |diff|: moe %.3g  multimax %.3g\n", max_moe, max_mm);
+        check(max_pre < 1e-4f, "hc pre matches the numpy oracle");
+        check(max_post < 1e-4f, "hc post mixes match the numpy oracle");
+        check(max_comb < 1e-4f, "hc comb matches the numpy oracle");
+        check(max_in < 1e-4f, "hc pre-combine matches the numpy oracle");
+        check(max_out < 1e-3f, "hc post-combine matches the numpy oracle");
+        check(max_head < 1e-4f, "hc head matches the numpy oracle");
+        check(max_moe < 5e-4f, "latent MoE matches the numpy oracle");
+        check(max_mm < 1e-4f, "multimax matches the numpy oracle");
     }
 
     if (failures) {

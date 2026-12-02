@@ -1,6 +1,8 @@
 // src/models/ernie55/ref.cpp - see ref.hpp for the semantics this implements and the assumptions it flags.
 #include "models/ernie55/ref.hpp"
 
+#include "basalt/artifact/dequant.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -603,6 +605,262 @@ MlaResult mla_forward(const Geometry& g, const MlaWeights& w, const std::vector<
     for (int t = 0; t < T; ++t)
         for (int j = 0; j <= t; ++j) res.idx_scores[t][j] = mla_indexer_ref(g, p, t, j);
     return res;
+}
+
+// ------------------------------------------------------------ mHC-4 hyper-connections
+
+bool load_hc(const std::string& path, const Pack& p, int layer, bool attn, HcWeights& w, std::string& err) {
+    const std::string pre = "blk." + std::to_string(layer) + ".hc_" + (attn ? "attn" : "ffn") + "_";
+    if (!get_mat(path, p, pre + "fn.weight", w.fn, err)) return false;
+    if (!get_vec(path, p, pre + "scale.weight", w.scale, err)) return false;
+    if (!get_vec(path, p, pre + "base.weight", w.base, err)) return false;
+    const int mixes = (2 + p.geo.hc_mult) * p.geo.hc_mult;
+    return shape_ok(w.fn, mixes, p.geo.hc_mult * p.geo.n_embd, pre + "fn.weight", err) &&
+           shape_ok(w.scale, 3, pre + "scale.weight", err) && shape_ok(w.base, mixes, pre + "base.weight", err);
+}
+
+bool load_hc_head(const std::string& path, const Pack& p, HcWeights& w, std::string& err) {
+    if (!get_mat(path, p, "output_hc_fn.weight", w.fn, err)) return false;
+    if (!get_vec(path, p, "output_hc_scale.weight", w.scale, err)) return false;
+    if (!get_vec(path, p, "output_hc_base.weight", w.base, err)) return false;
+    return shape_ok(w.fn, p.geo.hc_mult, p.geo.hc_mult * p.geo.n_embd, "output_hc_fn.weight", err) &&
+           shape_ok(w.scale, 1, "output_hc_scale.weight", err) &&
+           shape_ok(w.base, p.geo.hc_mult, "output_hc_base.weight", err);
+}
+
+void sinkhorn(Vec& m, int iters, float eps) {
+    const int hc = 4;
+    auto norm_cols = [&]() {  // over src per dst
+        for (int dst = 0; dst < hc; ++dst) {
+            double s = eps;
+            for (int src = 0; src < hc; ++src) s += m[src * hc + dst];
+            for (int src = 0; src < hc; ++src) m[src * hc + dst] = (float) (m[src * hc + dst] / s);
+        }
+    };
+    auto norm_rows = [&]() {  // over dst per src
+        for (int src = 0; src < hc; ++src) {
+            double s = eps;
+            for (int dst = 0; dst < hc; ++dst) s += m[src * hc + dst];
+            for (int dst = 0; dst < hc; ++dst) m[src * hc + dst] = (float) (m[src * hc + dst] / s);
+        }
+    };
+    norm_cols();
+    for (int i = 1; i < iters; ++i) {
+        norm_rows();
+        norm_cols();
+    }
+}
+
+HcMixes hc_mixes(const Geometry& g, const HcWeights& w, const std::vector<Vec>& streams) {
+    const int hc = (int) streams.size();
+    const int H = (int) streams[0].size();
+    Vec flat;
+    flat.reserve((size_t) hc * H);
+    for (const Vec& s : streams) flat.insert(flat.end(), s.begin(), s.end());
+    double ss = 0.0;
+    for (float v : flat) ss += (double) v * v;
+    const float rms = (float) std::sqrt(ss / flat.size()) + g.rms_eps;
+    Vec mixes = matvec(w.fn, flat.data());
+    for (float& v : mixes) v /= rms;
+    HcMixes m;
+    m.pre.resize(hc);
+    m.post.resize(hc);
+    m.comb.resize(hc * hc);
+    for (int s = 0; s < hc; ++s) {
+        m.pre[s] = sigmoid(mixes[s] * w.scale[0] + w.base[s]) + g.hc_eps;
+        m.post[s] = 2.f * sigmoid(mixes[hc + s] * w.scale[1] + w.base[hc + s]);
+    }
+    for (int i = 0; i < hc * hc; ++i) m.comb[i] = mixes[2 * hc + i] * w.scale[2] + w.base[2 * hc + i];
+    // softmax over dst per src, then +eps, then Sinkhorn
+    for (int src = 0; src < hc; ++src) {
+        float mx = m.comb[src * hc];
+        for (int dst = 1; dst < hc; ++dst) mx = std::max(mx, m.comb[src * hc + dst]);
+        double den = 0.0;
+        for (int dst = 0; dst < hc; ++dst) {
+            m.comb[src * hc + dst] = (float) std::exp((double) m.comb[src * hc + dst] - mx);
+            den += m.comb[src * hc + dst];
+        }
+        for (int dst = 0; dst < hc; ++dst) m.comb[src * hc + dst] = (float) (m.comb[src * hc + dst] / den);
+    }
+    for (float& v : m.comb) v += g.hc_eps;
+    sinkhorn(m.comb, g.hc_sinkhorn, g.hc_eps);
+    return m;
+}
+
+Vec hc_combine_pre(const std::vector<Vec>& streams, const Vec& pre) {
+    Vec out(streams[0].size(), 0.f);
+    for (size_t s = 0; s < streams.size(); ++s)
+        for (size_t d = 0; d < out.size(); ++d) out[d] += pre[s] * streams[s][d];
+    return out;
+}
+
+std::vector<Vec> hc_post_combine(const Vec& x, const std::vector<Vec>& residual, const Vec& post,
+                                 const Vec& comb) {
+    const int hc = (int) residual.size();
+    std::vector<Vec> out(hc, Vec(x.size(), 0.f));
+    for (int dst = 0; dst < hc; ++dst) {
+        for (size_t d = 0; d < x.size(); ++d) out[dst][d] = x[d] * post[dst];
+        for (int src = 0; src < hc; ++src) {
+            const float c = comb[src * hc + dst];
+            for (size_t d = 0; d < x.size(); ++d) out[dst][d] += residual[src][d] * c;
+        }
+    }
+    return out;
+}
+
+Vec hc_head(const Geometry& g, const HcWeights& w, const std::vector<Vec>& streams) {
+    const int hc = (int) streams.size();
+    Vec flat;
+    for (const Vec& s : streams) flat.insert(flat.end(), s.begin(), s.end());
+    double ss = 0.0;
+    for (float v : flat) ss += (double) v * v;
+    const float inv = 1.f / (float) std::sqrt(ss / flat.size() + g.rms_eps);
+    for (float& v : flat) v *= inv;
+    const Vec mixes = matvec(w.fn, flat.data());
+    Vec out(streams[0].size(), 0.f);
+    for (int s = 0; s < hc; ++s) {
+        const float p = sigmoid(mixes[s] * w.scale[0] + w.base[s]) + g.hc_eps;
+        for (size_t d = 0; d < out.size(); ++d) out[d] += p * streams[s][d];
+    }
+    return out;
+}
+
+Vec hc_mean(const std::vector<Vec>& streams) {
+    Vec out(streams[0].size(), 0.f);
+    for (const Vec& s : streams)
+        for (size_t d = 0; d < out.size(); ++d) out[d] += s[d];
+    for (float& v : out) v /= (float) streams.size();
+    return out;
+}
+
+// ------------------------------------------------------------ latent MoE + SiTU
+
+float situ_gate(float v, float beta) { return beta * std::tanh(v / beta) * sigmoid(v); }
+float situ_up(float v, float lb) { return lb > 0.f ? lb * std::tanh(v / lb) : v; }
+
+bool load_moe(const std::string& path, const Pack& p, int layer, MoeWeights& w, std::string& err) {
+    const Geometry& g = p.geo;
+    const std::string pre = "blk." + std::to_string(layer) + ".";
+    if (!get_mat(path, p, pre + "ffn_gate_inp.weight", w.gate_inp, err)) return false;
+    if (!get_vec(path, p, pre + "exp_probs_b.bias", w.probs_b, err)) return false;
+    if (!get_vec(path, p, pre + "exp_scale.weight", w.exp_scale, err)) return false;
+    if (!get_mat(path, p, pre + "ffn_latent_down.weight", w.latent_down, err)) return false;
+    if (!get_vec(path, p, pre + "ffn_latent_norm.weight", w.latent_norm, err)) return false;
+    if (!get_mat(path, p, pre + "ffn_latent_up.weight", w.latent_up, err)) return false;
+    if (!get_mat(path, p, pre + "ffn_gate_shexp.weight", w.sh_gate, err)) return false;
+    if (!get_mat(path, p, pre + "ffn_up_shexp.weight", w.sh_up, err)) return false;
+    if (!get_mat(path, p, pre + "ffn_down_shexp.weight", w.sh_down, err)) return false;
+    return shape_ok(w.gate_inp, 2 * g.n_expert, g.n_embd, pre + "ffn_gate_inp.weight", err) &&
+           shape_ok(w.probs_b, g.n_expert, pre + "exp_probs_b.bias", err) &&
+           shape_ok(w.exp_scale, g.n_expert, pre + "exp_scale.weight", err) &&
+           shape_ok(w.latent_down, g.latent, g.n_embd, pre + "ffn_latent_down.weight", err) &&
+           shape_ok(w.latent_norm, g.latent, pre + "ffn_latent_norm.weight", err) &&
+           shape_ok(w.latent_up, g.n_embd, g.latent, pre + "ffn_latent_up.weight", err) &&
+           shape_ok(w.sh_gate, g.n_ff_exp, g.n_embd, pre + "ffn_gate_shexp.weight", err) &&
+           shape_ok(w.sh_up, g.n_ff_exp, g.n_embd, pre + "ffn_up_shexp.weight", err) &&
+           shape_ok(w.sh_down, g.n_embd, g.n_ff_exp, pre + "ffn_down_shexp.weight", err);
+}
+
+bool read_expert(const std::string& path, const Pack& p, int moe_index, int e, int role, Mat& out,
+                 std::string& err) {
+    const Geometry& g = p.geo;
+    if (moe_index < 0 || moe_index >= (int) p.experts.size()) {
+        err = "no experts row " + std::to_string(moe_index);
+        return false;
+    }
+    if (e < 0 || e >= g.n_expert || role < 0 || role > 2) {
+        err = "expert/role out of range";
+        return false;
+    }
+    const ExpertRow& row = p.experts[moe_index];
+    const uint64_t rb_lat = mxfp4_row_bytes(g.latent), rb_ff = mxfp4_row_bytes(g.n_ff_exp);
+    // blob = gate (FF rows of LAT) | up (FF rows of LAT) | down (LAT rows of FF) | 16-byte tail
+    const int rows = role == 2 ? g.latent : g.n_ff_exp;
+    const int cols = role == 2 ? g.n_ff_exp : g.latent;
+    const uint64_t rb = role == 2 ? rb_ff : rb_lat;
+    const uint64_t base = p.experts_range.offset + row.offset + (uint64_t) e * row.blob_bytes +
+                          (role == 0 ? 0 : role == 1 ? (uint64_t) g.n_ff_exp * rb_lat
+                                                     : 2 * (uint64_t) g.n_ff_exp * rb_lat);
+    std::ifstream f(path, std::ios::binary);
+    if (!f) {
+        err = "cannot open " + path;
+        return false;
+    }
+    f.seekg((std::streamoff) base);
+    std::vector<uint8_t> buf((size_t) rb * rows);
+    f.read((char*) buf.data(), (std::streamsize) buf.size());
+    if (!f) {
+        err = "short read on experts blob";
+        return false;
+    }
+    out.rows = rows;
+    out.cols = cols;
+    out.w.resize((size_t) rows * cols);
+    for (int r = 0; r < rows; ++r)
+        for (int b = 0; b < cols / 32; ++b)
+            dequantize_mxfp4(buf.data() + (size_t) r * rb + b * 17, out.w.data() + (size_t) r * cols + b * 32);
+    return true;
+}
+
+Vec moe_forward(const Geometry& g, const std::string& path, const Pack& p, int moe_index,
+                const MoeWeights& w, const Vec& x, std::string& err) {
+    const int ne = g.n_expert;
+    Vec probs(ne);
+    for (int e = 0; e < ne; ++e) {
+        probs[e] = sigmoid(dot(w.gate_inp.row(e), x.data(), g.n_embd)) +
+                   sigmoid(dot(w.gate_inp.row(ne + e), x.data(), g.n_embd));
+    }
+    std::vector<int> idx(ne);
+    for (int e = 0; e < ne; ++e) idx[e] = e;
+    std::stable_sort(idx.begin(), idx.end(),
+                     [&](int a, int b) { return probs[a] + w.probs_b[a] > probs[b] + w.probs_b[b]; });
+    idx.resize(g.n_used);
+    double w_sum = 0.0;
+    for (int e : idx) w_sum += probs[e];
+    w_sum = std::max(w_sum, 1e-20);
+
+    const Vec routed = matvec(w.latent_down, x.data());
+    Vec acc(g.latent, 0.f);
+    for (int e : idx) {
+        Mat w1, w3, w2;
+        if (!read_expert(path, p, moe_index, e, 0, w1, err) || !read_expert(path, p, moe_index, e, 1, w3, err) ||
+            !read_expert(path, p, moe_index, e, 2, w2, err))
+            return {};
+        const Vec g1 = matvec(w1, routed.data());
+        const Vec u = matvec(w3, routed.data());
+        Vec act(g.n_ff_exp);
+        for (int i = 0; i < g.n_ff_exp; ++i)
+            act[i] = situ_gate(g1[i], g.situ_beta) * situ_up(u[i], g.situ_linear_beta);
+        const Vec y = matvec(w2, act.data());
+        const float we = (float) (probs[e] * w.exp_scale[e] / w_sum);
+        for (int d = 0; d < g.latent; ++d) acc[d] += we * y[d];
+    }
+    rmsnorm_inplace(acc, &w.latent_norm, g.rms_eps);
+    Vec out = matvec(w.latent_up, acc.data());
+
+    const Vec sg = matvec(w.sh_gate, x.data());
+    const Vec su = matvec(w.sh_up, x.data());
+    Vec act(g.n_ff_exp);
+    for (int i = 0; i < g.n_ff_exp; ++i)
+        act[i] = situ_gate(sg[i], g.situ_beta) * situ_up(su[i], g.situ_linear_beta);
+    const Vec sh = matvec(w.sh_down, act.data());
+    for (size_t d = 0; d < out.size(); ++d) out[d] += sh[d];
+    return out;
+}
+
+// ------------------------------------------------------------ MultiMax
+
+Vec multimax(const Geometry& g, const Vec& logits) {
+    const float* r = g.multimax.data();
+    const float* t = g.multimax.data() + 4;
+    Vec out(logits.size());
+    for (size_t i = 0; i < logits.size(); ++i) {
+        const float l = logits[i];
+        out[i] = l + t[0] * std::max(r[0] - l, 0.f) + t[1] * std::max(l - r[1], 0.f) +
+                 t[2] * std::max(r[2] - l, 0.f) * std::max(r[2] - l, 0.f) +
+                 t[3] * std::max(l - r[3], 0.f) * std::max(l - r[3], 0.f);
+    }
+    return out;
 }
 
 }  // namespace basalt::models::ernie55::ref
