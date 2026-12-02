@@ -3,7 +3,7 @@
 Fork-only feature branch: `lora-adapter` on azjhf-dev/basalt. Nothing here is proposed upstream.
 Pinned base: jesdga95/basalt @ `d0f35a8f` (`git describe`: v0.5.7-157-gd0f35a8f, 2026-11-26).
 
-Status: **iteration 5 (per-position logit deltas: `--diag-logits` gained a self-describing header and parity.py a `logits` mode that diffs (adapted − base) log-probs per position against llama-perplexity's `--kl-divergence-base` dumps; flag spellings verified against the pinned llama.cpp tree; the build and parity run still wait on a CUDA box). Iteration 4 (planner accounting; parity.py drives the real `basalt generate --model --tokens ids --max-new` CLI and reads its `T <id>` lines, with llama-tokenize supplying shared prompt ids). Iteration 3 — the adapter is applied: device upload (attach_lora), the two factor products as CUDA kernels, and injection into every decode-window, batch-window and prompt-chunk path of the dense stack, plus the parity harness scaffold. Compiles and runs need Ash's 5090 (no local CUDA toolchain); the parity run gates iteration 4.**
+Status: **iteration 6 (5090 runbook in this file + BASALT_LORA_STATS launch/row/FLOP counters in the dense forward, so the first real run measures the cost estimate). Iteration 5 (per-position logit deltas: `--diag-logits` gained a self-describing header and parity.py a `logits` mode that diffs (adapted − base) log-probs per position against llama-perplexity's `--kl-divergence-base` dumps; flag spellings verified against the pinned llama.cpp tree; the build and parity run still wait on a CUDA box). Iteration 4 (planner accounting; parity.py drives the real `basalt generate --model --tokens ids --max-new` CLI and reads its `T <id>` lines, with llama-tokenize supplying shared prompt ids). Iteration 3 — the adapter is applied: device upload (attach_lora), the two factor products as CUDA kernels, and injection into every decode-window, batch-window and prompt-chunk path of the dense stack, plus the parity harness scaffold. Compiles and runs need Ash's 5090 (no local CUDA toolchain); the parity run gates iteration 4.**
 
 Upstream asks for this in jesdga95/basalt#418 (open since 2026-11-18, no maintainer reply):
 `--lora adapter.gguf --lora-scale 0.8`, multiple adapters, swap without reloading the base.
@@ -117,7 +117,8 @@ Per targeted projection the two factor products add `2·r·(in+out)` FLOPs again
 base, e.g. q_proj ≈ 5.3%, ffn_down ≈ 4.9%. Across a full layer: roughly 4-5% more decode math,
 before the fixed cost of two small kernel launches per product (dominant at window size 1-16;
 batched windows and drafted windows amortize it). Prompt chunks take the unfused FP32 path while an
-adapter is on (see above), the bigger cost; both to be measured, not guessed, in iteration 4.
+adapter is on (see above), the bigger cost; both to be measured, not guessed, on the first 5090 run
+(`BASALT_LORA_STATS=1` counts the launches, rows and factor FLOPs; iteration 6).
 
 ### Drafters, vision, multi-card
 
@@ -169,6 +170,35 @@ Reference implementation: llama.cpp at a pinned commit, serving the card's exact
 3. **Optional gold run:** PEFT merge on CPU (Ash's 128 GB box can hold BF16) for a couple of prompts
    as the outer anchor.
 
+### Running the parity harness (Ash's 5090 box)
+
+Prereqs on the box:
+
+- this branch checked out and built with CUDA 13+: `cmake -B build -DBASALT_CUDA_CC=12.0
+  -DCMAKE_BUILD_TYPE=Release && cmake --build build -j` (the 5090 is capability 12.0); the binary
+  is `build/basalt`
+- the dense Qwen3.8-27B pack as shipped (NVFP4/FP8)
+- the Q8_0 base GGUF for llama.cpp and the F16 adapter GGUF (the harness-hub cards)
+
+Then, from the repo root (the harness clones and builds llama.cpp at the pinned commit into
+`--workdir`, runs both engines base and adapted, and writes the reports there):
+
+    python3 tools/lora/parity.py --mode tokens --basalt build/basalt --basalt-pack <pack> \
+        --llama-base <Q8_0 gguf> --adapter <adapter gguf>
+    python3 tools/lora/parity.py --mode logits --basalt build/basalt --basalt-pack <pack> \
+        --llama-base <Q8_0 gguf> --adapter <adapter gguf>
+
+Pass bar: tokens mode — exact-match greedy on all 6 prompts; logits mode — the adapted engines'
+argmax agrees at every compared position. The delta-error and base-drift numbers feed the cost
+section; thresholds land after this first run. Expect ~15-30 min for the llama.cpp build, then a
+few minutes of runs.
+
+For the launch/row/FLOP numbers behind the cost estimate: prefix any adapted `basalt generate`
+run with `BASALT_LORA_STATS=1` and the counts print at exit (host-side counters, no timing skew).
+
+Paste back to Instinct: the two report JSONs and the console tail — on a failure, the stderr of
+the engine command that died.
+
 ## Iterations
 
 1. This document: feasibility, anatomy, injection points, plan. (Done; posted to #inference.)
@@ -178,6 +208,8 @@ Reference implementation: llama.cpp at a pinned commit, serving the card's exact
 4. Planner accounting (`dense::lora_bytes` in the qwen35 fit check and split spec), parity.py
    token mode, and the logit-delta path (the `--diag-logits` header and parity.py `logits` mode).
    Gate: first real run on Ash's RTX 5090. Perf item still open: fused-chunk delta.
+   Iteration 6 adds the runbook above and `BASALT_LORA_STATS` launch/row/FLOP counters
+   (src/dense/forward.cpp) so that first run measures the estimate instead of guessing it.
 5. Hot-swap / scale-at-runtime, dual-card stage support, docs and limits. Revisit multi-adapter.
 
 ## References

@@ -17,6 +17,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
+#include <cstdlib>
 #include <initializer_list>
 #include <cstddef>
 #include <vector>
@@ -162,6 +164,34 @@ void prod_add(Model& m, const Linear& l, const void* yq, uint16_t* x, int T, cud
 // add scale * (x . A) . B into a linear's fp32 output, or into a fp32 scratch that joins the BF16 residual (one more
 // rounding than the fused epilogue's single add, documented in docs/lora.md).
 
+// Launch stats behind BASALT_LORA_STATS=1 (docs/lora.md's cost estimate, measured not guessed): at process exit the
+// run prints the adapter products' kernel launches, token rows and factor FLOPs. Host-side only; a no-op otherwise.
+namespace lora_stats {
+std::atomic<uint64_t> launches{0};   // kernel launches the deltas took (memset and add_scaled count too)
+std::atomic<uint64_t> rows{0};       // token rows through a delta
+std::atomic<uint64_t> flops{0};      // 2*r*(in+out) per row, the estimate's formula
+
+bool on() {
+    static const bool v = std::getenv("BASALT_LORA_STATS") != nullptr;
+    return v;
+}
+
+void print() {
+    std::fprintf(stderr, "lora stats: %llu launches, %llu rows, %.2f GFLOP of factor products\n",
+                 (unsigned long long) launches.load(), (unsigned long long) rows.load(),
+                 (double) flops.load() / 1e9);
+}
+
+void note(const LoraDev* d, int T, int kernels_n) {
+    if (!on()) return;
+    static const bool registered = (std::atexit(print), true);
+    (void) registered;
+    launches += (uint64_t) kernels_n;
+    rows += (uint64_t) T;
+    flops += (uint64_t) T * (uint64_t) (2 * (int64_t) d->r * (d->in + d->out));
+}
+}  // namespace lora_stats
+
 // layer il's adapter pairs (one per target, the unadapted ones null), null when the run has no adapter; the
 // drafter's layers pass il -1 and so never see one (the target verifies: its output stays the pack's exact output)
 const LoraDev* lora_layer(Model& m, int il) {
@@ -173,6 +203,7 @@ void lora_add(Model& m, const LoraDev* d, const float* x, float* y, int T, float
     if (!d || !d->a) return;
     kernels::lora_product_a(x, d->a, rbuf, T, d->r, d->in, s);
     kernels::lora_product_b(rbuf, d->b, y, d->scale, T, d->out, d->r, true, s);
+    lora_stats::note(d, T, 2);
 }
 
 // the same delta built in `delta` and added into the BF16 residual rows
@@ -183,6 +214,7 @@ void lora_residual(Model& m, const LoraDev* d, const float* x, uint16_t* res, fl
     kernels::lora_product_a(x, d->a, rbuf, T, d->r, d->in, s);
     kernels::lora_product_b(rbuf, d->b, delta, d->scale, T, d->out, d->r, false, s);
     kernels::add_scaled(res, delta, nullptr, (int64_t) T * d->out, s);
+    lora_stats::note(d, T, 4);
 }
 
 // h [T][rows] = silu(s_g gate x) (s_u up x): one window gemm call with the SwiGLU epilogue, which can also leave h as the
