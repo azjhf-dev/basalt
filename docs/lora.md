@@ -3,7 +3,7 @@
 Fork-only feature branch: `lora-adapter` on azjhf-dev/basalt. Nothing here is proposed upstream.
 Pinned base: jesdga95/basalt @ `d0f35a8f` (`git describe`: v0.5.7-157-gd0f35a8f, 2026-11-26).
 
-Status: **iteration 6 (5090 runbook in this file + BASALT_LORA_STATS launch/row/FLOP counters in the dense forward, so the first real run measures the cost estimate). Iteration 5 (per-position logit deltas: `--diag-logits` gained a self-describing header and parity.py a `logits` mode that diffs (adapted − base) log-probs per position against llama-perplexity's `--kl-divergence-base` dumps; flag spellings verified against the pinned llama.cpp tree; the build and parity run still wait on a CUDA box). Iteration 4 (planner accounting; parity.py drives the real `basalt generate --model --tokens ids --max-new` CLI and reads its `T <id>` lines, with llama-tokenize supplying shared prompt ids). Iteration 3 — the adapter is applied: device upload (attach_lora), the two factor products as CUDA kernels, and injection into every decode-window, batch-window and prompt-chunk path of the dense stack, plus the parity harness scaffold. Compiles and runs need Ash's 5090 (no local CUDA toolchain); the parity run gates iteration 4.**
+Status: **iteration 7 (the gold anchor: tools/lora/gold_peft.py dumps the HF+PEFT BF16 runs in the BSLOGIT1 format, and parity.py --mode compare diffs any two engines' dump pairs offline - verified end to end on synthetic dumps of both containers). Iteration 6 (5090 runbook in this file + BASALT_LORA_STATS launch/row/FLOP counters in the dense forward, so the first real run measures the cost estimate). Iteration 5 (per-position logit deltas: `--diag-logits` gained a self-describing header and parity.py a `logits` mode that diffs (adapted − base) log-probs per position against llama-perplexity's `--kl-divergence-base` dumps; flag spellings verified against the pinned llama.cpp tree; the build and parity run still wait on a CUDA box). Iteration 4 (planner accounting; parity.py drives the real `basalt generate --model --tokens ids --max-new` CLI and reads its `T <id>` lines, with llama-tokenize supplying shared prompt ids). Iteration 3 — the adapter is applied: device upload (attach_lora), the two factor products as CUDA kernels, and injection into every decode-window, batch-window and prompt-chunk path of the dense stack, plus the parity harness scaffold. Compiles and runs need Ash's 5090 (no local CUDA toolchain); the parity run gates iteration 4.**
 
 Upstream asks for this in jesdga95/basalt#418 (open since 2026-11-18, no maintainer reply):
 `--lora adapter.gguf --lora-scale 0.8`, multiple adapters, swap without reloading the base.
@@ -167,8 +167,11 @@ Reference implementation: llama.cpp at a pinned commit, serving the card's exact
    n_ctx/2..n_ctx−2 with n_ctx = ⌊len/2⌋; entries at llama.cpp's clamp floor are skipped. Hard
    gate: the adapted engines' argmax agrees at every compared position; max/mean |Δerr| and the
    base-vs-base drift are reported for context (thresholds land after the first real run).
-3. **Optional gold run:** PEFT merge on CPU (Ash's 128 GB box can hold BF16) for a couple of prompts
-   as the outer anchor.
+3. **Gold run (landed, iteration 7):** `tools/lora/gold_peft.py` runs the HF base + PEFT adapter in
+   BF16 (CPU on Ash's 128 GB box, or `--device cuda`) and dumps per-position logits in the same
+   BSLOGIT1 format; `parity.py --mode compare --a-base F --a-lora F --b-base F --b-lora F` diffs any
+   two engines' dump pairs offline (both containers auto-detect), so basalt-vs-gold and
+   llama-vs-gold run from files after the live modes.
 
 ### Running the parity harness (Ash's 5090 box)
 
@@ -195,6 +198,15 @@ few minutes of runs.
 
 For the launch/row/FLOP numbers behind the cost estimate: prefix any adapted `basalt generate`
 run with `BASALT_LORA_STATS=1` and the counts print at exit (host-side counters, no timing skew).
+
+Optional outer anchor (needs the HF base weights and the PEFT adapter dir, and torch/transformers/
+peft installed):
+
+    python3 tools/lora/gold_peft.py --hf-base <hf dir> --peft-adapter <peft dir> \
+        --llama-bin /tmp/lora-parity/llama.cpp/build/bin --llama-base <Q8_0 gguf>
+    python3 tools/lora/parity.py --mode compare \
+        --a-base /tmp/lora-gold/p0-gold-base.bin --a-lora /tmp/lora-gold/p0-gold-lora.bin \
+        --b-base /tmp/lora-parity/p0-basalt-base.bin --b-lora /tmp/lora-parity/p0-basalt-lora.bin
 
 Paste back to Instinct: the two report JSONs and the console tail — on a failure, the stderr of
 the engine command that died.
