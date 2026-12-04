@@ -43,6 +43,8 @@ struct FixtureTensor {
     std::string name;
     uint64_t ne0, ne1;       // GGUF order: dim 0 fastest
     std::vector<uint16_t> f16;
+    std::vector<float> f32;  // used instead of f16 when type is 0 (F32)
+    uint32_t type = 1;       // ggml type: 0 F32, 1 F16
 };
 
 struct Fixture {
@@ -92,16 +94,24 @@ struct Fixture {
             u32(2);
             u64(t.ne0);
             u64(t.ne1);
-            u32(1);   // F16
+            u32(t.type);
             u64(off);
-            const uint64_t bytes = t.ne0 * t.ne1 * 2;
+            const uint64_t bytes = t.ne0 * t.ne1 * (t.type == 0 ? 4 : 2);
             off += (bytes + 31) & ~31ull;
         }
         while (b.size() % 32) b.push_back(0);
         for (const FixtureTensor& t : tensors) {
-            for (uint16_t h : t.f16) {
-                b.push_back((uint8_t) h);
-                b.push_back((uint8_t) (h >> 8));
+            if (t.type == 0) {
+                for (float v : t.f32) {
+                    uint32_t u;
+                    std::memcpy(&u, &v, 4);
+                    u32(u);
+                }
+            } else {
+                for (uint16_t h : t.f16) {
+                    b.push_back((uint8_t) h);
+                    b.push_back((uint8_t) (h >> 8));
+                }
             }
             while (b.size() % 32) b.push_back(0);
         }
@@ -127,15 +137,39 @@ static Geometry test_geometry() {
 
 // A [8][4] with A[i + 8k] = (i == k), and a [4][16] with B[k + 4j] = (k == j % 4) ? 0.5 : 0.
 static FixtureTensor gate_a(const char* name = "blk.1.ffn_gate.weight.lora_a") {
-    FixtureTensor t{name, 8, 4, {}};
+    FixtureTensor t{name, 8, 4, {}, {}};
     for (int k = 0; k < 4; ++k)
         for (int i = 0; i < 8; ++i) t.f16.push_back(f32_to_f16(i == k ? 1.0f : 0.0f));
     return t;
 }
 static FixtureTensor gate_b(const char* name = "blk.1.ffn_gate.weight.lora_b") {
-    FixtureTensor t{name, 4, 16, {}};
+    FixtureTensor t{name, 4, 16, {}, {}};
     for (int j = 0; j < 16; ++j)
         for (int k = 0; k < 4; ++k) t.f16.push_back(f32_to_f16(k == j % 4 ? 0.5f : 0.0f));
+    return t;
+}
+// The same pair in F32 storage (the loader takes both; iteration 8's check 10).
+static FixtureTensor gate_a_f32(const char* name = "blk.1.ffn_gate.weight.lora_a") {
+    FixtureTensor t{name, 8, 4, {}, {}, 0};
+    for (int k = 0; k < 4; ++k)
+        for (int i = 0; i < 8; ++i) t.f32.push_back(i == k ? 1.0f : 0.0f);
+    return t;
+}
+static FixtureTensor gate_b_f32(const char* name = "blk.1.ffn_gate.weight.lora_b") {
+    FixtureTensor t{name, 4, 16, {}, {}, 0};
+    for (int j = 0; j < 16; ++j)
+        for (int k = 0; k < 4; ++k) t.f32.push_back(k == j % 4 ? 0.5f : 0.0f);
+    return t;
+}
+// A structurally valid, all-zero pair for a target: a [in][rank], b [rank][out], both F16.
+static FixtureTensor zero_a(const char* name, uint64_t in, uint64_t rank) {
+    FixtureTensor t{name, in, rank, {}, {}};
+    t.f16.assign(in * rank, f32_to_f16(0.0f));
+    return t;
+}
+static FixtureTensor zero_b(const char* name, uint64_t rank, uint64_t out) {
+    FixtureTensor t{name, rank, out, {}, {}};
+    t.f16.assign(rank * out, f32_to_f16(0.0f));
     return t;
 }
 
@@ -278,6 +312,67 @@ int main(int argc, char** argv) {
         LoraAdapter la;
         std::string err;
         CHECK(!la.load(p, "qwen35", g, 1.0f, err), "unpaired factor refused");
+    }
+    {   // 9. the CPU reference applies each row independently (rows > 1)
+        Fixture fx;
+        fx.tensors = {gate_a(), gate_b()};
+        const std::string p = dir + "/rows.gguf";
+        fx.write(p);
+        LoraAdapter la;
+        std::string err;
+        CHECK(la.load(p, "qwen35", g, 1.0f, err), err.c_str());
+        float x[3 * 8], y[3 * 16] = {};
+        for (int r = 0; r < 3; ++r)
+            for (int i = 0; i < 8; ++i) x[r * 8 + i] = (float) (r + 1) * (float) (i + 1);   // row r: (r+1)*(1..8)
+        lora_apply_ref(*la.find(1, LoraTarget::FfnGate), la.rank(), la.scale(), x, 3, y);
+        bool ok = true;
+        for (int r = 0; r < 3; ++r)
+            for (int j = 0; j < 16; ++j)
+                ok = ok && std::fabs(y[r * 16 + j] - 2.0f * (float) (r + 1) * (float) (j % 4 + 1)) < 1e-4f;
+        CHECK(ok, "lora_apply_ref is per-row over 3 rows");
+    }
+    {   // 10. F32 factors load and apply like the F16 ones
+        Fixture fx;
+        fx.tensors = {gate_a_f32(), gate_b_f32()};
+        const std::string p = dir + "/f32.gguf";
+        fx.write(p);
+        LoraAdapter la;
+        std::string err;
+        CHECK(la.load(p, "qwen35", g, 1.0f, err), err.c_str());
+        float x[8], y[16] = {};
+        for (int i = 0; i < 8; ++i) x[i] = (float) (i + 1);
+        lora_apply_ref(*la.find(1, LoraTarget::FfnGate), la.rank(), la.scale(), x, 1, y);
+        bool ok = true;
+        for (int j = 0; j < 16; ++j) ok = ok && std::fabs(y[j] - 2.0f * (float) (j % 4 + 1)) < 1e-6f;
+        CHECK(ok, "F32 factors apply exactly");
+    }
+    {   // 11. a tensor whose rank disagrees with the rest is refused
+        Fixture fx;
+        FixtureTensor odd = gate_a("blk.2.ffn_up.weight.lora_a");
+        odd.ne1 = 5;   // rank 5 against the fixture's 4
+        odd.f16.assign(8 * 5, f32_to_f16(0.0f));
+        fx.tensors = {gate_a(), gate_b(), odd, zero_b("blk.2.ffn_up.weight.lora_b", 5, 16)};
+        const std::string p = dir + "/rank.gguf";
+        fx.write(p);
+        LoraAdapter la;
+        std::string err;
+        CHECK(!la.load(p, "qwen35", g, 1.0f, err) && err.find("rank") != std::string::npos,
+              "mixed ranks refused");
+    }
+    {   // 12. ffn_down and attn_output resolve with the base projection's shape
+        Fixture fx;
+        fx.tensors = {zero_a("blk.1.ffn_down.weight.lora_a", 16, 4), zero_b("blk.1.ffn_down.weight.lora_b", 4, 8),
+                      zero_a("blk.3.attn_output.weight.lora_a", 8, 4), zero_b("blk.3.attn_output.weight.lora_b", 4, 8)};
+        const std::string p = dir + "/targets.gguf";
+        fx.write(p);
+        LoraAdapter la;
+        std::string err;
+        CHECK(la.load(p, "qwen35", g, 1.0f, err), err.c_str());
+        const LoraPair* down = la.find(1, LoraTarget::FfnDown);
+        const LoraPair* out = la.find(3, LoraTarget::AttnOutput);
+        CHECK(down && down->in == 16 && down->out == 8, "ffn_down is n_ff -> n_embd");
+        CHECK(out && out->in == 8 && out->out == 8, "attn_output is AQ -> n_embd");
+        CHECK(!la.find(2, LoraTarget::AttnOutput), "attn_output only on the layer the file carries");
     }
 
     std::printf(failures ? "lora_test: FAILED (%d)\n" : "lora_test: all checks passed\n", failures);

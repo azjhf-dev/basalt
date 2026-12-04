@@ -3,7 +3,7 @@
 Fork-only feature branch: `lora-adapter` on azjhf-dev/basalt. Nothing here is proposed upstream.
 Pinned base: jesdga95/basalt @ `d0f35a8f` (`git describe`: v0.5.7-157-gd0f35a8f, 2026-11-26).
 
-Status: **iteration 7 (the gold anchor: tools/lora/gold_peft.py dumps the HF+PEFT BF16 runs in the BSLOGIT1 format, and parity.py --mode compare diffs any two engines' dump pairs offline - verified end to end on synthetic dumps of both containers). Iteration 6 (5090 runbook in this file + BASALT_LORA_STATS launch/row/FLOP counters in the dense forward, so the first real run measures the cost estimate). Iteration 5 (per-position logit deltas: `--diag-logits` gained a self-describing header and parity.py a `logits` mode that diffs (adapted − base) log-probs per position against llama-perplexity's `--kl-divergence-base` dumps; flag spellings verified against the pinned llama.cpp tree; the build and parity run still wait on a CUDA box). Iteration 4 (planner accounting; parity.py drives the real `basalt generate --model --tokens ids --max-new` CLI and reads its `T <id>` lines, with llama-tokenize supplying shared prompt ids). Iteration 3 — the adapter is applied: device upload (attach_lora), the two factor products as CUDA kernels, and injection into every decode-window, batch-window and prompt-chunk path of the dense stack, plus the parity harness scaffold. Compiles and runs need Ash's 5090 (no local CUDA toolchain); the parity run gates iteration 4.**
+Status: **iteration 8 (lora_test gains checks 9-12 - multi-row apply, F32 factors, rank-mismatch refusal, ffn_down/attn_output shapes - and the CPU gate now builds and runs host-only with plain g++, no CUDA toolchain; command in the iterations list). Iteration 7 (the gold anchor: tools/lora/gold_peft.py dumps the HF+PEFT BF16 runs in the BSLOGIT1 format, and parity.py --mode compare diffs any two engines' dump pairs offline - verified end to end on synthetic dumps of both containers). Iteration 6 (5090 runbook in this file + BASALT_LORA_STATS launch/row/FLOP counters in the dense forward, so the first real run measures the cost estimate). Iteration 5 (per-position logit deltas: `--diag-logits` gained a self-describing header and parity.py a `logits` mode that diffs (adapted − base) log-probs per position against llama-perplexity's `--kl-divergence-base` dumps; flag spellings verified against the pinned llama.cpp tree; the build and parity run still wait on a CUDA box). Iteration 4 (planner accounting; parity.py drives the real `basalt generate --model --tokens ids --max-new` CLI and reads its `T <id>` lines, with llama-tokenize supplying shared prompt ids). Iteration 3 — the adapter is applied: device upload (attach_lora), the two factor products as CUDA kernels, and injection into every decode-window, batch-window and prompt-chunk path of the dense stack, plus the parity harness scaffold. Compiles and runs need Ash's 5090 (no local CUDA toolchain); the parity run gates iteration 4.**
 
 Upstream asks for this in jesdga95/basalt#418 (open since 2026-11-18, no maintainer reply):
 `--lora adapter.gguf --lora-scale 0.8`, multiple adapters, swap without reloading the base.
@@ -215,6 +215,12 @@ the engine command that died.
 
 1. This document: feasibility, anatomy, injection points, plan. (Done; posted to #inference.)
 2. GGUF adapter loader + `--lora` / `--lora-scale` + CPU contract tests. Compile-checked only.
+   Iteration 8 widened the fixture checks to 12 (multi-row apply, F32 factors, rank mismatch,
+   ffn_down/attn_output shapes) and verified the gate is host-only - no CUDA toolchain needed:
+
+       g++ -std=c++20 -Wall -Wextra -Iinclude -Isrc -o /tmp/lora_test \
+           src/dense/lora_test.cpp src/dense/lora.cpp src/platform/{file,memory,direct_file,process,mapped_file,cpu,system,dynlib}.cpp -ldl
+       /tmp/lora_test     # or, with the adapter file: /tmp/lora_test super-adapter-lora-F16.gguf
 3. Decode-window products (plain + batched windows) + parity harness scripts. Gate: first real run
    on Ash's RTX 5090.
 4. Planner accounting (`dense::lora_bytes` in the qwen35 fit check and split spec), parity.py
