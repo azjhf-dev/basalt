@@ -144,12 +144,54 @@ class TinyCheckpoint:
         add_f32("model.mhc_contract.hc_head_fn", (4 * H, 4))
         add_bf16("model.lm_head.multimax_ranges", (4,))
         add_bf16("model.lm_head.multimax_ts", (4,))
-        # the drafter: one MTP stage with two experts
-        for e in range(2):
-            codes, scales, _, _ = mxfp4_tensor(rng, FF, LAT)
-            add(f"model.mtp.0.block_sparse_moe.experts.{e}.w1.weight", codes, "I8", [FF, LAT // 2])
-            add(f"model.mtp.0.block_sparse_moe.experts.{e}.w1.weight_scale_inv", scales, "F8_E8M0", [FF, LAT // 32])
-        add_bf16("model.mtp.markov_head.markov_w1.weight", (64, 64))
+        # the drafter: 3 full MTP stages (HCA without the compressor + latent MoE) and the shared heads,
+        # mirroring the real checkpoint's model.mtp.* structure at tiny dims (verified against the real
+        # safetensors headers, iteration 13)
+        for s in range(3):
+            m = f"model.mtp.{s}."
+            add_bf16(m + "input_layernorm.weight", (H,))
+            add_bf16(m + "post_attention_layernorm.weight", (H,))
+            add_fp8(m + "self_attn.gate_proj.weight", 128, 128)
+            add_fp8(m + "self_attn.linear_q_down_proj.weight", 128, H)
+            add_fp8(m + "self_attn.linear_q_up_proj.weight", 256, 128)
+            add_fp8(m + "self_attn.linear_kv_proj.weight", 128, H)
+            add_fp8(m + "self_attn.linear_o_group_proj", 128, 128)
+            add_fp8(m + "self_attn.o_proj.weight", H, 128)
+            add_bf16(m + "self_attn.q_layernorm.weight", (128,))
+            add_bf16(m + "self_attn.kv_layernorm.weight", (128,))
+            add_f32(m + "self_attn.core_attention.attn_sink", (2,))
+            add_bf16(m + "self_attn.vha_postmix_U", (2, 4))
+            add_bf16(m + "self_attn.vha_postmix_V", (2, 4))
+            for kind in ("self_attention", "mlp"):
+                add_f32(m + f"{kind}_hyper_connection.mapping_proj.weight", (4 * H, 24))
+                add_f32(m + f"{kind}_hyper_connection.bias", (24,))
+                for a in ("alpha_pre", "alpha_post", "alpha_res"):
+                    add_f32(m + f"{kind}_hyper_connection.{a}", (1,))
+            add_bf16(m + "block_sparse_moe.gate.weight", (NE, H))
+            add_bf16(m + "block_sparse_moe.gate.weight_1", (NE, H))
+            add_f32(m + "block_sparse_moe.e_score_correction_bias", (NE,))
+            add_f32(m + "block_sparse_moe.gate.routed_scaling_factor_param", (NE,))
+            add_bf16(m + "block_sparse_moe.latent_norm.weight", (LAT,))
+            add_fp8(m + "block_sparse_moe.fc1_latent_proj.weight", LAT, H)
+            add_fp8(m + "block_sparse_moe.fc2_latent_proj.weight", H, LAT)
+            add_fp8(m + "block_sparse_moe.shared_experts.w1.weight", FF, H)
+            add_fp8(m + "block_sparse_moe.shared_experts.w3.weight", FF, H)
+            add_fp8(m + "block_sparse_moe.shared_experts.w2.weight", H, FF)
+            for e in range(NE):
+                for r, (rows, cols) in (("w1", (FF, LAT)), ("w3", (FF, LAT)), ("w2", (LAT, FF))):
+                    codes, scales, _, _ = mxfp4_tensor(rng, rows, cols)
+                    add(m + f"block_sparse_moe.experts.{e}.{r}.weight", codes, "I8", [rows, cols // 2])
+                    add(m + f"block_sparse_moe.experts.{e}.{r}.weight_scale_inv", scales, "F8_E8M0",
+                        [rows, cols // 32])
+        add_bf16("model.mtp.markov_head.markov_w1.weight", (256, VOCAB))
+        add_bf16("model.mtp.markov_head.markov_w2.weight", (VOCAB, 256))
+        add_bf16("model.mtp.confidence_head.projection.weight", (1, H + 256))
+        add_bf16("model.mtp.feature_norm.weight", (H,))
+        add_fp8("model.mtp.feature_projection.weight", H, 3 * H)
+        add_f32("model.mtp.mhc_contract.hc_head_base", (4,))
+        add_f32("model.mtp.mhc_contract.hc_head_scale", (1,))
+        add_f32("model.mtp.mhc_contract.hc_head_fn", (4 * H, 4))
+        add_bf16("model.mtp.norm.weight", (H,))
 
         # shards: everything in one, except the embed in a second
         names = sorted(self.tensors)

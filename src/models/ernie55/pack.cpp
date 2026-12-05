@@ -3,6 +3,8 @@
 // layout, drafter manifest). No device work; the compute path loads through this and still refuses to decode.
 #include "models/ernie55/pack.hpp"
 
+#include "models/ernie55/dspark.hpp"
+
 #include <string>
 
 namespace basalt::models::ernie55 {
@@ -176,6 +178,12 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     if (total != p.dspark_raw.size()) {
         err = path + ": dspark/raw is " + std::to_string(p.dspark_raw.size()) + " bytes, the manifest implies " +
               std::to_string(total);
+        return false;
+    }
+    // the drafter's structural contract (stages, experts, shared heads)
+    Dspark drafter;
+    if (!resolve_dspark(p, drafter, err)) {
+        err = path + ": " + err;
         return false;
     }
     return true;
