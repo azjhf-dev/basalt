@@ -44,6 +44,13 @@ public:
     bool alpha_defaulted() const { return alpha_defaulted_; }
     /// The scale applied to every product: (alpha / rank) * user_scale.
     float scale() const { return scale_; }
+    /// The user scale the run last set (--lora-scale at load, set_user_scale after).
+    float user_scale() const { return user_scale_; }
+    /// Re-arms the scale without reloading the file: scale becomes (alpha / rank) * user_scale, so 0 switches
+    /// the adapter off and 1 restores its own alpha/rank. Refuses a negative user_scale (returns false, the
+    /// scale unchanged). Device copies made by attach_lora keep the old scale until sync_lora_scale
+    /// (dense/model.hpp) re-reads it.
+    bool set_user_scale(float user_scale);
     const std::vector<LoraPair>& pairs() const { return pairs_; }
     /// The pair for one layer's target, or nullptr.
     const LoraPair* find(int layer, LoraTarget t) const;
@@ -59,6 +66,7 @@ private:
     double alpha_ = 0.0;
     bool alpha_defaulted_ = false;
     float scale_ = 1.0f;
+    float user_scale_ = 1.0f;
     uint64_t bytes_ = 0;
 };
 

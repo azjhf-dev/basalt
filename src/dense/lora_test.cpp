@@ -374,6 +374,49 @@ int main(int argc, char** argv) {
         CHECK(out && out->in == 8 && out->out == 8, "attn_output is AQ -> n_embd");
         CHECK(!la.find(2, LoraTarget::AttnOutput), "attn_output only on the layer the file carries");
     }
+    {   // 13. set_user_scale re-arms the scale without a reload, and the delta follows it linearly
+        Fixture fx;
+        fx.tensors = {gate_a(), gate_b()};
+        const std::string p = dir + "/rearm.gguf";
+        fx.write(p);
+        LoraAdapter la;
+        std::string err;
+        CHECK(la.load(p, "qwen35", g, 1.0f, err), err.c_str());   // scale 4.0 (alpha 16 / rank 4)
+        CHECK(la.user_scale() == 1.0f, "the load's user scale is remembered");
+        CHECK(la.set_user_scale(0.25f) && std::fabs(la.scale() - 1.0f) < 1e-6f && la.user_scale() == 0.25f,
+              "re-armed scale is alpha/rank x the new user scale");
+        float x[8], y[16] = {};
+        for (int i = 0; i < 8; ++i) x[i] = (float) (i + 1);
+        lora_apply_ref(*la.find(1, LoraTarget::FfnGate), la.rank(), la.scale(), x, 1, y);
+        bool ok = true;
+        for (int j = 0; j < 16; ++j) ok = ok && std::fabs(y[j] - 0.5f * (float) (j % 4 + 1)) < 1e-4f;
+        CHECK(ok, "the re-armed scale applies (a quarter of check 1's delta)");
+        CHECK(la.set_user_scale(0.0f) && la.scale() == 0.0f, "scale 0 is the adapter off (lora_layer's gate)");
+        CHECK(la.set_user_scale(1.0f) && std::fabs(la.scale() - 4.0f) < 1e-6f, "1.0 restores the file's own scale");
+    }
+    {   // 14. a negative user scale is refused and the scale is unchanged
+        Fixture fx;
+        fx.tensors = {gate_a(), gate_b()};
+        const std::string p = dir + "/neg.gguf";
+        fx.write(p);
+        LoraAdapter la;
+        std::string err;
+        CHECK(la.load(p, "qwen35", g, 1.0f, err), err.c_str());
+        CHECK(!la.set_user_scale(-0.5f) && std::fabs(la.scale() - 4.0f) < 1e-6f && la.user_scale() == 1.0f,
+              "negative user scale refused, scale unchanged");
+    }
+    {   // 15. a defaulted alpha re-arms against rank (scale 1.0 x user before and after)
+        Fixture fx;
+        fx.write_alpha = false;
+        fx.tensors = {gate_a(), gate_b()};
+        const std::string p = dir + "/noalpha_rearm.gguf";
+        fx.write(p);
+        LoraAdapter la;
+        std::string err;
+        CHECK(la.load(p, "qwen35", g, 3.0f, err), err.c_str());
+        CHECK(la.alpha_defaulted() && la.set_user_scale(2.0f) && std::fabs(la.scale() - 2.0f) < 1e-6f,
+              "no alpha: the re-armed scale is the user scale alone");
+    }
 
     std::printf(failures ? "lora_test: FAILED (%d)\n" : "lora_test: all checks passed\n", failures);
     return failures ? 1 : 0;

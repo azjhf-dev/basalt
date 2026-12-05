@@ -195,7 +195,13 @@ void note(const LoraDev* d, int T, int kernels_n) {
 // layer il's adapter pairs (one per target, the unadapted ones null), null when the run has no adapter; the
 // drafter's layers pass il -1 and so never see one (the target verifies: its output stays the pack's exact output)
 const LoraDev* lora_layer(Model& m, int il) {
-    return il >= 0 && !m.lora_w.empty() ? m.lora_w[(size_t) il].data() : nullptr;
+    if (il < 0 || m.lora_w.empty()) return nullptr;
+    const LoraDev* lw = m.lora_w[(size_t) il].data();
+    // a zero scale is the adapter switched off at runtime (set_user_scale + sync_lora_scale): every product and
+    // path behaves as if none were attached, the fused epilogues back on and no delta launches
+    for (int t = 0; t < kLoraTargets; ++t)
+        if (lw[t].a) return lw[t].scale == 0.0f ? nullptr : lw;
+    return lw;   // this layer carries nothing either way
 }
 
 // y[T][out] += scale * (x . A) . B, x the rows the base product read (before its quantization)

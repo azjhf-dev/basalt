@@ -156,6 +156,11 @@ bool attach_drafter(Model& m, std::string& err);
 /// device copies and the products' scratch (forward.cpp's lora_add / lora_residual).  Called after make_model, on
 /// the model's card.  True with no adapter.
 bool attach_lora(Model& m, std::string& err);
+/// Re-reads the adapter's scale (LoraAdapter::set_user_scale, dense/lora.hpp) into every device copy, so a scale
+/// change lands without re-uploading the factors: the scale is a kernel argument, never device data.  A scale of
+/// 0 is the adapter switched off at runtime: forward.cpp's lora_layer returns none and the fused paths come back.
+/// No-op with no adapter.
+void sync_lora_scale(Model& m);
 std::unique_ptr<model::ModelSession> make_session(Model& m, std::string& err);
 /// Layers a prompt split's card may hold (the last ones): the most its share's cut puts there.
 constexpr int kPromptSplitLayers = 20;

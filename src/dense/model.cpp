@@ -370,6 +370,15 @@ bool attach_lora(Model& m, std::string& err) {
     return true;
 }
 
+void sync_lora_scale(Model& m) {
+    const LoraAdapter* ad = m.o.lora;
+    if (!ad || m.lora_w.empty()) return;
+    const float s = ad->scale();
+    for (auto& layer : m.lora_w)
+        for (LoraDev& d : layer)
+            if (d.a) d.scale = s;
+}
+
 namespace {
 // a cell of one attention layer, K and V: fp16 (format 0), int8 codes with their fp16 scales (1), or NVFP4 codes with their
 // E4M3 scales (2)

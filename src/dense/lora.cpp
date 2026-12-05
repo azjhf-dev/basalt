@@ -142,6 +142,7 @@ bool LoraAdapter::load(const std::string& path, const std::string& arch, const G
     }
     rank_ = (int) rank;
     if (alpha_defaulted_) alpha_ = (double) rank_;   // no alpha in the file: scale 1.0 before --lora-scale
+    user_scale_ = user_scale;
     scale_ = (float) (alpha_ / (double) rank_) * user_scale;
 
     pairs_.assign((size_t) g.n_layers * kLoraTargets, LoraPair{});
@@ -180,6 +181,13 @@ bool LoraAdapter::load(const std::string& path, const std::string& arch, const G
         bytes_ += payload_bytes(*h.t) + payload_bytes(*other->t);
         pairs_[(size_t) h.layer * kLoraTargets + (size_t) p.target] = p;
     }
+    return true;
+}
+
+bool LoraAdapter::set_user_scale(float user_scale) {
+    if (rank_ == 0 || user_scale < 0.0f) return false;
+    user_scale_ = user_scale;
+    scale_ = (float) (alpha_ / (double) rank_) * user_scale;
     return true;
 }
 
