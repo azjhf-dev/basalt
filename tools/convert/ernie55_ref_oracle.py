@@ -11,6 +11,7 @@ writes a binary oracle file (inputs + expected outputs) that ernie55_ref_test co
     f32 hcin[Thc*H], f32 hcout[Thc*4*H], f32 head[Thc*H]
     i32 Tmoe, f32 xmoe[Tmoe*H], f32 moe[Tmoe*H]
     i32 V, f32 logits_in[V], f32 logits_out[V]
+    i32 Td, f32 xd[Td*H], f32 dattn[Td*H], i32 Tdm, f32 xdm[Tdm*H], f32 dmoe[Tdm*H]  (draft stage 0)
 
 Usage: ernie55_ref_oracle.py PACK OUT_BIN
 """
@@ -328,6 +329,150 @@ def multimax(mm, logits):
             t[2] * np.maximum(r[2] - l, 0) ** 2 + t[3] * np.maximum(l - r[3], 0) ** 2)
 
 
+E4M3_TABLE = None
+
+
+def e4m3_table():
+    global E4M3_TABLE
+    if E4M3_TABLE is None:
+        t = np.zeros(256, dtype=np.float64)
+        for v in range(256):
+            sgn, e, m_ = v >> 7, (v >> 3) & 15, v & 7
+            val = np.exp2(-6.0) * (m_ / 8) if e == 0 else np.exp2(e - 7) * (1 + m_ / 8)
+            t[v] = -val if sgn else val
+        E4M3_TABLE = t
+    return E4M3_TABLE
+
+
+class Dspark:
+    """The pack's raw drafter section: manifest + dspark/raw bytes, dequantized on demand."""
+
+    def __init__(self, mf, path: str):
+        self.manifest = json.loads(mf.read("dspark/manifest.json"))
+        start, size = mf.section("dspark/raw")
+        with open(path, "rb") as f:
+            f.seek(start)
+            self.blob = f.read(size)
+
+    def raw(self, name: str) -> bytes:
+        e = self.manifest[name]
+        return self.blob[e["offset"]:e["offset"] + e["bytes"]]
+
+    def shape(self, name: str):
+        return self.manifest[name]["shape"]
+
+    def bf16(self, name: str) -> np.ndarray:
+        e = self.manifest[name]
+        u = np.frombuffer(self.raw(name), "<u2").astype(np.uint32) << 16
+        return u.view(np.float32).astype(np.float64).reshape(e["shape"])
+
+    def f32(self, name: str) -> np.ndarray:
+        e = self.manifest[name]
+        return np.frombuffer(self.raw(name), "<f4").astype(np.float64).reshape(e["shape"])
+
+    def fp8(self, name: str) -> np.ndarray:
+        """FP8 E4M3 + F32 128x128 scale grid -> float64 [rows, cols]."""
+        rows, cols = self.manifest[name]["shape"]
+        sc_name = name[:-7] + ".weight_scale_inv" if name.endswith(".weight") else name + "_scale_inv"
+        if sc_name not in self.manifest:
+            sc_name = name + "_scale_inv"
+        codes = np.frombuffer(self.raw(name), np.uint8).reshape(rows, cols)
+        scales = np.frombuffer(self.raw(sc_name), "<f4").astype(np.float64)
+        br, bc = (rows + 127) // 128, (cols + 127) // 128
+        scales = scales.reshape(br, bc)
+        grid = np.repeat(np.repeat(scales, 128, axis=0), 128, axis=1)[:rows, :cols]
+        return e4m3_table()[codes] * grid
+
+    def mxfp4(self, name: str) -> np.ndarray:
+        """Checkpoint MXFP4 (I8 pairs + E8M0 scales) -> float64 [rows, cols]."""
+        rows, half = self.manifest[name]["shape"]
+        cols = half * 2
+        codes = np.frombuffer(self.raw(name), np.uint8).reshape(rows, half)
+        scales = np.frombuffer(self.raw(name + "_scale_inv"), np.uint8).reshape(rows, cols // 32)
+        # the doubled E2M1 table with 2^(s-128) matches the repacked experts section (dequantize_mxfp4)
+        d = np.exp2(scales.astype(np.float64) - 128)
+        out = np.empty((rows, cols), dtype=np.float64)
+        nib = np.empty((rows, cols), np.uint8)
+        nib[:, 0::2] = codes & 15
+        nib[:, 1::2] = codes >> 4
+        val = KVALUES_FP4[nib].astype(np.float64)
+        for b in range(cols // 32):
+            out[:, b * 32:(b + 1) * 32] = val[:, b * 32:(b + 1) * 32] * d[:, b:b + 1]
+        return out
+
+
+def dstage_attn(g, ds, x, pos0=0):
+    """One draft stage's compressor-free HCA block (mirrors ref::dstage_attn)."""
+    nh, hd, H = g["nh"], g["hd"], g["H"]
+    ql, eps, win = g["q_lora"], g["eps"], g["window"]
+    og, ol, rot = g["o_groups"], g["o_lora"], g["rot"]
+    m = "model.mtp.0."
+    q_a, q_b = ds.fp8(m + "self_attn.linear_q_down_proj.weight"), ds.fp8(m + "self_attn.linear_q_up_proj.weight")
+    kvw, o_a, o_b = ds.fp8(m + "self_attn.linear_kv_proj.weight"), ds.fp8(m + "self_attn.linear_o_group_proj"),         ds.fp8(m + "self_attn.o_proj.weight")
+    gatew = ds.fp8(m + "self_attn.gate_proj.weight")
+    qan, kvn = ds.bf16(m + "self_attn.q_layernorm.weight"), ds.bf16(m + "self_attn.kv_layernorm.weight")
+    sinks = ds.f32(m + "self_attn.core_attention.attn_sink")
+    U, V = ds.bf16(m + "self_attn.vha_postmix_U"), ds.bf16(m + "self_attn.vha_postmix_V")
+    vha = np.eye(nh) + V @ U.T
+    inv = yarn_inv_freq(rot, g["comp_base"], 1 / g["yarn_factor"], g["yarn_ctx"], g["beta_fast"], g["beta_slow"])
+    off = hd - rot
+    T = len(x)
+    qr = rmsnorm(x @ q_a.T, qan, eps)
+    q = (qr @ q_b.T).reshape(T, nh, hd)
+    q = q / np.sqrt(np.mean(q**2, axis=-1, keepdims=True) + eps)
+    for t in range(T):
+        rope(q[t], off, pos0 + t, inv)
+    kv = rmsnorm(x @ kvw.T, kvn, eps)
+    for t in range(T):
+        rope(kv[t:t + 1], off, pos0 + t, inv)
+    out = np.zeros((T, H), np.float64)
+    scale = 1 / np.sqrt(hd)
+    for t in range(T):
+        j0 = max(0, t - win + 1)
+        keys = kv[j0:t + 1]
+        s = (q[t] @ keys.T) * scale
+        p = np.stack([softmax_sink(s[h], sinks[h]) for h in range(nh)])
+        heads = p @ keys
+        for h in range(nh):
+            rope_back(heads[h:h + 1], off, pos0 + t, inv)
+        heads = np.einsum("hg,gd->hd", vha, heads)
+        gate = 1 / (1 + np.exp(-(qr[t] @ gatew.T)))
+        oa = np.zeros(og * ol)
+        for gg in range(og):
+            sl = heads[gg * (nh // og):(gg + 1) * (nh // og)].reshape(-1)
+            oa[gg * ol:(gg + 1) * ol] = (o_a[gg * ol:(gg + 1) * ol] @ sl) * gate[gg * ol:(gg + 1) * ol]
+        out[t] = o_b @ oa
+    return out
+
+
+def dstage_moe(g, ds, stage: int, x):
+    """One token through a draft stage's latent MoE + shared expert (mirrors ref::dstage_moe)."""
+    m = f"model.mtp.{stage}."
+    ne, H, lat, ff = g["n_expert"], g["H"], g["latent"], g["ff"]
+    g0, g1 = ds.bf16(m + "block_sparse_moe.gate.weight"), ds.bf16(m + "block_sparse_moe.gate.weight_1")
+    probs_b = ds.f32(m + "block_sparse_moe.e_score_correction_bias")
+    exp_scale = ds.f32(m + "block_sparse_moe.gate.routed_scaling_factor_param")
+    lat_down = ds.fp8(m + "block_sparse_moe.fc1_latent_proj.weight")
+    lat_norm = ds.bf16(m + "block_sparse_moe.latent_norm.weight")
+    lat_up = ds.fp8(m + "block_sparse_moe.fc2_latent_proj.weight")
+    sh1, sh3, sh2 = (ds.fp8(m + f"block_sparse_moe.shared_experts.{r}.weight") for r in ("w1", "w3", "w2"))
+    probs = sigmoid(x @ g0.T) + sigmoid(x @ g1.T)
+    sel = np.argsort(-(probs + probs_b), kind="stable")[: g["n_used"]]
+    w_sum = max(probs[sel].sum(), 1e-20)
+    routed = lat_down @ x
+    acc = np.zeros(lat)
+    for e in sel:
+        w1 = ds.mxfp4(m + f"block_sparse_moe.experts.{e}.w1.weight")
+        w3 = ds.mxfp4(m + f"block_sparse_moe.experts.{e}.w3.weight")
+        w2 = ds.mxfp4(m + f"block_sparse_moe.experts.{e}.w2.weight")
+        act = situ_gate(w1 @ routed, g["situ_beta"]) * situ_up(w3 @ routed, g["situ_lb"])
+        acc += (probs[e] * exp_scale[e] / w_sum) * (w2 @ act)
+    acc = rmsnorm(acc, lat_norm, g["eps"])
+    out = lat_up @ acc
+    act = situ_gate(sh1 @ x, g["situ_beta"]) * situ_up(sh3 @ x, g["situ_lb"])
+    return out + sh2 @ act
+
+
 def main(pack_path: str, out_path: str):
     pk = Pack(pack_path)
     A = "ernie55."
@@ -382,6 +527,13 @@ def main(pack_path: str, out_path: str):
     moe = np.stack([moe_forward(pk, ex, g, 1, xmoe[t]) for t in range(Tmoe)])
     logits = rng.standard_normal(V) * 8
     lout = multimax(g["mm"], logits)
+    # the DSpark draft stage (stage 0): attention block over Td tokens, MoE over Tdm tokens
+    ds = Dspark(ModelFile(pack_path), pack_path)
+    Td, Tdm = 7, 6
+    xd = rng.standard_normal((Td, g["H"]))
+    dattn = dstage_attn(g, ds, xd)
+    xdm = rng.standard_normal((Tdm, g["H"]))
+    dmoe = np.stack([dstage_moe(g, ds, 0, xdm[t]) for t in range(Tdm)])
     with open(out_path, "wb") as f:
         f.write(struct.pack("<i", Th))
         f.write(xh.astype("<f4").tobytes())
@@ -404,8 +556,14 @@ def main(pack_path: str, out_path: str):
         f.write(struct.pack("<i", V))
         f.write(logits.astype("<f4").tobytes())
         f.write(lout.astype("<f4").tobytes())
+        f.write(struct.pack("<i", Td))
+        f.write(xd.astype("<f4").tobytes())
+        f.write(dattn.astype("<f4").tobytes())
+        f.write(struct.pack("<i", Tdm))
+        f.write(xdm.astype("<f4").tobytes())
+        f.write(dmoe.astype("<f4").tobytes())
     print(f"oracle written: hca {hca.shape}, mla {mla.shape}, idx {idx.shape}, hc {Thc}, moe {moe.shape}, "
-          f"multimax {V} -> {out_path}")
+          f"multimax {V}, dspark attn {dattn.shape} moe {dmoe.shape} -> {out_path}")
 
 
 if __name__ == "__main__":
