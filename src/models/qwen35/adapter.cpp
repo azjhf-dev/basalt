@@ -134,6 +134,22 @@ public:
 
     const model::ModelDesc& desc() const override { return desc_; }
 
+    // LORASCALE (docs/lora.md's runtime scale): the adapter's scale re-armed between requests, 0 switching it off.
+    bool set_lora_scale(float user_scale, std::string& err) override {
+        if (lora_.pairs().empty()) {
+            err = "qwen35: no --lora adapter is loaded";
+            return false;
+        }
+        if (!lora_.set_user_scale(user_scale)) {
+            err = "qwen35: the LoRA scale is 0 or more";
+            return false;
+        }
+        dense::sync_lora_scale(*model_);
+        basalt::log::info("basalt qwen35", "lora: scale re-armed to %.4g (user scale %.4g)", (double) lora_.scale(),
+                          (double) lora_.user_scale());
+        return true;
+    }
+
     std::string gpu_report(int card) const override {
         if (card < 0) return {};
         if (split_at_ > 0) return split_report((size_t) card);

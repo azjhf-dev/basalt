@@ -117,6 +117,29 @@ Flow Runtime::dispatch() {
         stats_tick(true);   // the cards' expert slots moved
         return Flow::next;
     }
+    // LORASCALE <s>, between requests and windows: the loaded LoRA adapter's scale re-armed (docs/lora.md), s 0
+    // or more - 0 switches the adapter off, 1 restores the file's own alpha/rank.  Replies LORASCALE <s>.
+    if (line.rfind("LORASCALE ", 0) == 0) {
+        std::string lerr;
+        if (batch_on()) {
+            lerr = "LORASCALE: not while batch slots are decoding";
+        } else {
+            const char* num = line.c_str() + 10;
+            char* e = nullptr;
+            const double s = std::strtod(num, &e);
+            if (e == num || *e != '\0') {
+                lerr = "LORASCALE <scale>: a number, 0 or more (0 switches the adapter off)";
+            } else if (set_lora_scale((float) s, lerr)) {
+                std::printf("LORASCALE %.6g\n", s);
+                std::fflush(stdout);
+            }
+        }
+        if (!lerr.empty()) {
+            std::printf("ERR %s\n", lerr.c_str());
+            std::fflush(stdout);
+        }
+        return Flow::next;
+    }
     // SLEEP / WAKE, between requests: the expert cache gives its VRAM back down to its smallest size (every
     // expert keeps a RAM copy and the slot it held is remembered), so the process can be suspended with little
     // VRAM left to save; WAKE maps the cache again and puts each expert back in its slot.  Reply: a VRAM line.

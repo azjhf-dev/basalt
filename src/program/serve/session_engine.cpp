@@ -228,6 +228,7 @@ public:
         return written;
     }
     bool park_idle_engine(std::string&) override { return false; }
+    bool set_lora_scale(float user_scale, std::string& e) override { return model_.set_lora_scale(user_scale, e); }
     // a model with an elastic KV: its ceiling as an INFO line whenever it moves (the server reports it in /v1/status)
     int64_t kv_ceiling_sent_ = -1;
     void kv_ceiling_note() override {

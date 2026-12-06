@@ -314,6 +314,12 @@ public:
     /// Card `card`'s part of a several-card run once loaded (0 = the main card), for the start line after the load
     /// (model/multi_gpu.hpp gpu_parts_line): the peer's report when the model has one; empty: nothing to say.
     virtual std::string gpu_report(int card) const { return peer() ? peer()->peer_report((size_t) card) : std::string(); }
+    /// Re-arms the run's LoRA adapter scale (dense/lora.hpp's set_user_scale) and lands it on the device copies,
+    /// between requests. False with the reason when the model carries no adapter.
+    virtual bool set_lora_scale(float user_scale, std::string& err) {
+        err = "this model carries no LoRA adapter";
+        return false;
+    }
 };
 
 /// A started model and its sessions.
