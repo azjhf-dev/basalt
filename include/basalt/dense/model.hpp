@@ -161,6 +161,10 @@ bool attach_lora(Model& m, std::string& err);
 /// 0 is the adapter switched off at runtime: forward.cpp's lora_layer returns none and the fused paths come back.
 /// No-op with no adapter.
 void sync_lora_scale(Model& m);
+/// The adapter's device copies and the products' scratch freed (hot-swap, docs/lora.md): forward behaves as if no
+/// adapter were attached (m.lora_w empties, so lora_layer returns none) and the VRAM is the run's again.  Safe to
+/// call with no adapter.  attach_lora with a freshly loaded adapter is the swap's other half.
+void detach_lora(Model& m);
 std::unique_ptr<model::ModelSession> make_session(Model& m, std::string& err);
 /// Layers a prompt split's card may hold (the last ones): the most its share's cut puts there.
 constexpr int kPromptSplitLayers = 20;

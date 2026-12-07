@@ -150,6 +150,36 @@ public:
         return true;
     }
 
+    // LORASWAP (docs/lora.md's hot-swap): the adapter file changed without a model reload.  The new file is
+    // validated host-side before the running adapter is touched; the device copies and scratch are freed
+    // (detach_lora), the validated adapter moves in and uploads (attach_lora).  An empty path unloads.
+    bool swap_lora(const std::string& path, float user_scale, std::string& err) override {
+        if (user_scale < 0.0f) {
+            err = "qwen35: the LoRA scale is 0 or more";
+            return false;
+        }
+        if (path.empty()) {
+            if (lora_.pairs().empty()) {
+                err = "qwen35: no --lora adapter is loaded";
+                return false;
+            }
+            lora_ = dense::LoraAdapter{};
+            dense::detach_lora(*model_);
+            basalt::log::info("basalt qwen35", "lora: adapter unloaded, the device copies and scratch freed");
+            return true;
+        }
+        dense::LoraAdapter nu;
+        if (!nu.load(path, "qwen35", *geo_, user_scale, err)) return false;   // the running adapter is untouched
+        dense::detach_lora(*model_);
+        lora_ = std::move(nu);
+        if (!dense::attach_lora(*model_, err)) return false;   // unloaded now; the error says why
+        size_t npairs = 0;
+        for (const dense::LoraPair& p : lora_.pairs()) npairs += p.a != nullptr;
+        basalt::log::info("basalt qwen35", "lora: swapped in %zu projections, rank %d, scale %.4g from %s", npairs,
+                          lora_.rank(), (double) lora_.scale(), path.c_str());
+        return true;
+    }
+
     std::string gpu_report(int card) const override {
         if (card < 0) return {};
         if (split_at_ > 0) return split_report((size_t) card);

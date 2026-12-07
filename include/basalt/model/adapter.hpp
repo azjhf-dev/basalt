@@ -316,7 +316,14 @@ public:
     virtual std::string gpu_report(int card) const { return peer() ? peer()->peer_report((size_t) card) : std::string(); }
     /// Re-arms the run's LoRA adapter scale (dense/lora.hpp's set_user_scale) and lands it on the device copies,
     /// between requests. False with the reason when the model carries no adapter.
-    virtual bool set_lora_scale(float user_scale, std::string& err) {
+    virtual bool set_lora_scale(float, std::string& err) {
+        err = "this model carries no LoRA adapter";
+        return false;
+    }
+    /// Hot-swap of the LoRA adapter (docs/lora.md): `path` replaces the loaded adapter between requests, an empty
+    /// path unloads it (the device copies and scratch freed), `user_scale` as --lora-scale.  False with the reason;
+    /// a failed swap leaves the previous adapter running.
+    virtual bool swap_lora(const std::string&, float, std::string& err) {
         err = "this model carries no LoRA adapter";
         return false;
     }

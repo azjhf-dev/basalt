@@ -379,6 +379,37 @@ void sync_lora_scale(Model& m) {
             if (d.a) d.scale = s;
 }
 
+void detach_lora(Model& m) {
+    if (m.lora_w.empty() && !m.ws.lora_delta) return;
+    // the adapter's device copies and scratch leave, and out of `owned` with them: ~Model frees what owned holds,
+    // so a freed pointer left there would be a double free
+    std::vector<void*> gone;
+    for (auto& layer : m.lora_w)
+        for (LoraDev& d : layer)
+            if (d.a) {
+                cudaFree((void*) d.a);
+                cudaFree((void*) d.b);
+                gone.push_back((void*) d.a);
+                gone.push_back((void*) d.b);
+            }
+    m.lora_w.clear();
+    if (m.ws.lora_delta) {   // the products' scratch: one allocation the window and chunk rows share
+        cudaFree(m.ws.lora_delta);
+        gone.push_back(m.ws.lora_delta);
+        m.ws.lora_delta = m.ws.lora_r = nullptr;
+        m.cs.lora_delta = m.cs.lora_r = nullptr;
+    }
+    std::vector<void*> keep;
+    keep.reserve(m.owned.size());
+    for (void* p : m.owned) {
+        bool freed = false;
+        for (void* g : gone) freed = freed || p == g;
+        if (!freed) keep.push_back(p);
+    }
+    m.owned.swap(keep);
+    cudaGetLastError();   // a stray free must not poison the next call's error check
+}
+
 namespace {
 // a cell of one attention layer, K and V: fp16 (format 0), int8 codes with their fp16 scales (1), or NVFP4 codes with their
 // E4M3 scales (2)

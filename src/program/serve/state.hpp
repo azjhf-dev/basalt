@@ -151,6 +151,12 @@ public:
         e = "no LoRA adapter is loaded";
         return false;
     }
+    /// LORASWAP's reach into the loaded model: the LoRA adapter hot-swapped without a model reload
+    /// (docs/lora.md), an empty path unloads it.  False with the reason; a failed swap keeps the old adapter.
+    virtual bool swap_lora(const std::string& path, float user_scale, std::string& e) {
+        e = "no LoRA adapter is loaded";
+        return false;
+    }
     // ---- the console's figures (console_stats.hpp), once the server sends STATS
     ConsoleStats stats{};
     /// The model's expert counts so far (none for a dense model).

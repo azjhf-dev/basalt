@@ -418,6 +418,35 @@ int main(int argc, char** argv) {
               "no alpha: the re-armed scale is the user scale alone");
     }
 
+    {   // 16. a reload starts empty and a validated adapter moves in (hot-swap's two halves)
+        Fixture fx;
+        fx.tensors = {gate_a(), gate_b()};
+        const std::string p = dir + "/swap_a.gguf";
+        fx.write(p);
+        Fixture fx2;
+        fx2.alpha = 8.0f;   // alpha 8 / rank 4 = scale 2 x user
+        fx2.tensors = {gate_a("blk.3.attn_q.weight.lora_a"), gate_b("blk.3.attn_q.weight.lora_b")};
+        const std::string p2 = dir + "/swap_b.gguf";
+        fx2.write(p2);
+        LoraAdapter la;
+        std::string err;
+        CHECK(la.load(p, "qwen35", g, 1.0f, err), err.c_str());   // scale 4.0
+        const uint64_t a_bytes = la.bytes();
+        CHECK(la.load(p2, "qwen35", g, 0.5f, err), err.c_str());   // reload over the same object: scale 1.0
+        CHECK(std::fabs(la.scale() - 1.0f) < 1e-6f && la.bytes() == a_bytes && la.find(3, LoraTarget::AttnQ) &&
+                  !la.find(1, LoraTarget::FfnGate),
+              "reload: the scale, the bytes and the pairs are the second file's alone");
+        LoraAdapter nu;
+        CHECK(nu.load(p, "qwen35", g, 1.0f, err), err.c_str());
+        la = std::move(nu);   // the swap's validated adapter moves in
+        CHECK(std::fabs(la.scale() - 4.0f) < 1e-6f && la.find(1, LoraTarget::FfnGate) &&
+                  !la.find(3, LoraTarget::AttnQ),
+              "move: the moved-in adapter replaces the old");
+        la = LoraAdapter{};   // unload
+        CHECK(la.pairs().empty() && la.bytes() == 0 && std::fabs(la.scale() - 1.0f) < 1e-6f,
+              "unload: the adapter is empty");
+    }
+
     std::printf(failures ? "lora_test: FAILED (%d)\n" : "lora_test: all checks passed\n", failures);
     return failures ? 1 : 0;
 }

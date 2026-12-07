@@ -140,6 +140,45 @@ Flow Runtime::dispatch() {
         }
         return Flow::next;
     }
+    // LORASWAP off | LORASWAP <path> [scale], between requests and windows: the LoRA adapter hot-swapped without
+    // a model reload (docs/lora.md).  The new file is validated before the running adapter is touched, so a
+    // failed swap keeps it; `off` unloads and frees the device copies.  Replies LORASWAP ok / LORASWAP off.
+    if (line.rfind("LORASWAP ", 0) == 0) {
+        std::string swerr;
+        if (batch_on()) {
+            swerr = "LORASWAP: not while batch slots are decoding";
+        } else {
+            const std::string rest = line.substr(9);
+            const size_t sp = rest.find(' ');
+            const std::string path = rest.substr(0, sp);
+            float s = 1.0f;
+            if (sp != std::string::npos) {
+                const std::string stok = rest.substr(sp + 1);
+                char* e = nullptr;
+                const double v = std::strtod(stok.c_str(), &e);
+                if (e == stok.c_str() || *e != '\0' || v < 0.0)
+                    swerr = "LORASWAP <path> [scale]: the scale is a number, 0 or more (paths take no spaces)";
+                else
+                    s = (float) v;
+            }
+            if (swerr.empty()) {
+                if (path == "off") {
+                    if (swap_lora("", 1.0f, swerr)) {
+                        std::printf("LORASWAP off\n");
+                        std::fflush(stdout);
+                    }
+                } else if (swap_lora(path, s, swerr)) {
+                    std::printf("LORASWAP ok\n");
+                    std::fflush(stdout);
+                }
+            }
+        }
+        if (!swerr.empty()) {
+            std::printf("ERR %s\n", swerr.c_str());
+            std::fflush(stdout);
+        }
+        return Flow::next;
+    }
     // SLEEP / WAKE, between requests: the expert cache gives its VRAM back down to its smallest size (every
     // expert keeps a RAM copy and the slot it held is remembered), so the process can be suspended with little
     // VRAM left to save; WAKE maps the cache again and puts each expert back in its slot.  Reply: a VRAM line.

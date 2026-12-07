@@ -32,6 +32,11 @@ public:
     LoraAdapter() = default;
     LoraAdapter(const LoraAdapter&) = delete;
     LoraAdapter& operator=(const LoraAdapter&) = delete;
+    LoraAdapter(LoraAdapter&&) = default;             // hot-swap (docs/lora.md): a validated adapter moves in
+    LoraAdapter& operator=(LoraAdapter&&) = default;
+
+    /// Back to empty: no file, no pairs, scale 1.0.  load() starts here, so a reload never mixes two files.
+    void reset();
 
     /// Parses the adapter GGUF at `path`, refuses anything that is not a LoRA adapter for `arch`, and resolves
     /// every tensor against `g`: a tensor whose base name is not a qwen35 dense linear, sits on a layer of the

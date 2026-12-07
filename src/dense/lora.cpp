@@ -70,6 +70,7 @@ const LoraPair* LoraAdapter::find(int layer, LoraTarget t) const {
 
 bool LoraAdapter::load(const std::string& path, const std::string& arch, const Geometry& g, float user_scale,
                        std::string& err) {
+    reset();   // a reload (hot-swap) starts empty: no pair or byte of the previous file survives
     try {
         gg_ = std::make_unique<GgufFile>(path);
     } catch (const std::exception& e) {
@@ -182,6 +183,18 @@ bool LoraAdapter::load(const std::string& path, const std::string& arch, const G
         pairs_[(size_t) h.layer * kLoraTargets + (size_t) p.target] = p;
     }
     return true;
+}
+
+void LoraAdapter::reset() {
+    gg_.reset();
+    path_.clear();
+    pairs_.clear();
+    rank_ = 0;
+    alpha_ = 0.0;
+    alpha_defaulted_ = false;
+    scale_ = 1.0f;
+    user_scale_ = 1.0f;
+    bytes_ = 0;
 }
 
 bool LoraAdapter::set_user_scale(float user_scale) {
