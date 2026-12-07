@@ -13,9 +13,10 @@
 //   model.mtp.feature_projection / feature_norm   the 3 stages' features (3*n_embd) folded to n_embd
 //   model.mtp.mhc_contract.*  the drafter's own hyper-connection head
 //   model.mtp.norm.weight     the drafter's final norm
-// What a stage's attention computes over the 7-token draft block, how the noise token enters, and the
-// verify-time use of the markov and confidence heads are NOT derivable from the checkpoint; this contract
-// covers structure only, and says so anywhere semantics would be a guess.
+// The draft/verify SEMANTICS (block formation, noise token, markov/confidence chain, feature fold,
+// target-layer convention) are not derivable from the checkpoint; they are grounded in the community
+// DSpark driver that the official checkpoint validates against (llama.cpp PR #33875, acceptance 0.62-0.73
+// on free-form text) and live in docs/models/ernie55-dspark-chain.md. This contract covers structure.
 #pragma once
 
 #include "models/ernie55/pack.hpp"
@@ -53,6 +54,7 @@ struct DsparkHeads {
     DsparkTensor confidence_proj;            ///< [1, n_embd + rank]
     DsparkTensor feature_norm;               ///< [n_embd]
     DsparkTensor feature_proj;               ///< [n_embd, 3*n_embd], FP8 with a scale pair
+    DsparkTensor feature_proj_scale;         ///< the pair's F32 128x128 scale grid
     DsparkTensor hc_base, hc_scale, hc_fn;   ///< the drafter's hyper-connection head
     DsparkTensor norm;                       ///< the drafter's final norm [n_embd]
 };

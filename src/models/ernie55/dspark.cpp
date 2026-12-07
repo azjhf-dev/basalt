@@ -272,6 +272,7 @@ bool resolve_dspark(const Pack& p, Dspark& out, std::string& err) {
               ", " + std::to_string(ceil128(3 * (uint64_t) H)) + "]";
         return false;
     }
+    out.heads.feature_proj_scale = fps->second;
     for (const auto& kv : heads) {
         const std::string& n = kv.first;
         static const char* kHeads[] = {"model.mtp.markov_head.markov_w1.weight",

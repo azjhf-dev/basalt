@@ -3,6 +3,7 @@
 
 #include "basalt/artifact/dequant.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -374,6 +375,66 @@ Vec dstage_moe(const Pack& p, const Geometry& g, const DsparkStage& st, const Ds
     const Vec sh = matvec(w.sh_down, act.data());
     for (size_t d = 0; d < out.size(); ++d) out[d] += sh[d];
     return out;
+}
+
+// ------------------------------------------------------------ the draft chain tail
+
+bool load_dchain_heads(const Pack& p, const Dspark& d, DchainHeads& w, std::string& err) {
+    Mat conf;
+    if (!draw_mat(p, d.heads.markov_w1, w.markov_w1, err) ||
+        !draw_mat(p, d.heads.markov_w2, w.markov_w2, err) ||
+        !draw_mat(p, d.heads.confidence_proj, conf, err) ||  // [1, H + R]
+        !draw_mat_fp8(p, d.heads.feature_proj, d.heads.feature_proj_scale, w.feature_proj, err) ||
+        !draw_vec(p, d.heads.feature_norm, w.feature_norm, err))
+        return false;
+    w.conf_proj = std::move(conf.w);
+    return true;
+}
+
+Vec feature_fold(const Geometry& g, const DchainHeads& w, const Vec& feats) {
+    Vec out = matvec(w.feature_proj, feats.data());
+    rmsnorm_inplace(out, &w.feature_norm, g.rms_eps);
+    return out;
+}
+
+DchainResult dstage_chain(const Geometry& g, const DchainHeads& w, const Vec& hidden, const Vec& base,
+                          int32_t anchor) {
+    const int64_t H = g.n_embd, V = g.n_vocab, R = g.dspark_markov_rank;
+    const int64_t B = (int64_t) base.size() / V;
+    DchainResult r;
+    r.logits.rows = (int) V;
+    r.logits.cols = (int) B;
+    r.logits.w.resize(base.size());
+    r.conf.resize(B);
+    int32_t prev = anchor;
+    std::vector<float> feat((size_t) H + R);
+    for (int64_t i = 0; i < B; ++i) {
+        // m = markov_w1[:, prev]  (column prev of the [R, V] bottleneck)
+        Vec m(R);
+        for (int64_t k = 0; k < R; ++k) m[k] = w.markov_w1.w[(size_t) k * V + prev];
+        const Vec bias = matvec(w.markov_w2, m.data());
+        Vec col(V);
+        for (int64_t v = 0; v < V; ++v) col[v] = base[(size_t) i * V + v] + bias[v];
+        // conf_i = sigmoid(conf_proj . [hidden_i; m])
+        std::memcpy(feat.data(), hidden.data() + (size_t) i * H, (size_t) H * sizeof(float));
+        std::memcpy(feat.data() + H, m.data(), (size_t) R * sizeof(float));
+        r.conf[i] = sigmoid(dot(w.conf_proj.data(), feat.data(), (int) feat.size()));
+        // multimax with masked_fill semantics: multimax(clamp(x, +-1e30)) + (x - clamp(x))
+        Vec clamped(V);
+        for (int64_t v = 0; v < V; ++v) clamped[v] = std::min(1e30f, std::max(-1e30f, col[v]));
+        Vec mm = multimax(g, clamped);
+        int32_t arg = 0;
+        for (int64_t v = 0; v < V; ++v) {
+            const float val = mm[v] + (col[v] - clamped[v]);
+            r.logits.w[(size_t) i * V + v] = val;
+            if (val > r.logits.w[(size_t) i * V + arg]) arg = (int32_t) v;
+        }
+        if (i + 1 < B) {
+            prev = arg;
+            r.drafted.push_back(arg);
+        }
+    }
+    return r;
 }
 
 }  // namespace basalt::models::ernie55::ref

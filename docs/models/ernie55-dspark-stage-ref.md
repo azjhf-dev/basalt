@@ -33,10 +33,11 @@ stage 0 of the tiny pack): max rel |diff| (|d-e|/(1+|e|)) is 2.08e-05 attention,
 tolerances as the trunk suites. Full regression green: pack/ref/contract/kernel/MLA/hc-moe/dspark suites,
 7,069-case tokenizer parity, 11 converter unit tests. All CPU; no CUDA touched.
 
-## What stays open (not derivable from the checkpoint)
+## What was open after this iteration (closed in iteration 15)
 
-How a draft stage's input block is formed (which hidden states, what the noise token does there), how the
-hyper-connection streams wrap a draft stage (the stage carries the tensors; the stream semantics around a
-draft block are the trunk machinery's), rope parameters beyond the HCA mirror (the stage uses the HCA rope
-base by assumption), and the draft/verify-time use of the markov head, confidence head and feature fold.
-These gate the draft/verify loop; the per-block math is now proven ground.
+Block formation, the noise token's role, the feature fold, and the markov/confidence heads' draft-time use
+were not derivable from the checkpoint at this point. Iteration 15 grounds them in the community driver
+the official checkpoint validates against (llama.cpp PR #33875) and implements the chain tail:
+`docs/models/ernie55-dspark-chain.md`. Still open there: how the hyper-connection streams wrap a draft
+stage, and the verify-side confidence policy. Rope parameters beyond the HCA mirror remain an assumption
+(the stage uses the HCA rope base), consistent with the driver's plain-rope draft layers.

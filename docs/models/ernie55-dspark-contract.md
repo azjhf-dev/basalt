@@ -28,10 +28,11 @@ The config confirms: `dspark_block_size 7`, `dspark_markov_rank 256`, `dspark_no
 
 ## What this is not
 
-The contract is structural. What a stage's attention computes over the 7-token draft block, how the noise
-token enters, and the verify-time semantics of the markov and confidence heads are NOT derivable from the
-checkpoint; the code says so wherever semantics would be a guess. llama.cpp PR #31925 does not help here:
-it covers only the Base model's single NextN layer, not the Preview's 3-stage DSpark.
+The contract is structural. The draft/verify semantics (block formation, noise token, markov/confidence
+chain, feature fold, target-layer convention) are not derivable from the checkpoint; they are grounded in
+the community driver the official checkpoint validates against (llama.cpp PR #33875, which supersedes the
+Base-only PR #31925) and live in `docs/models/ernie55-dspark-chain.md`. The code says so wherever
+semantics would be a guess.
 
 ## Validation rules (resolve_dspark)
 

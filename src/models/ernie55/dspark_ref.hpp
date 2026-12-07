@@ -4,11 +4,11 @@
 // (the draft block is 7 tokens, far inside the window); the MoE is the trunk latent MoE with experts read
 // from the raw safetensors slices instead of the repacked experts section.
 //
-// Scope honesty: this is the per-block MATH of a stage, cross-checked against the Python oracle. How a
-// draft stage's input block is formed (which hidden states, what the noise token does there), how the
-// hyper-connection streams wrap a draft stage, and how the markov/confidence heads and the feature fold
-// are used at draft/verify time are NOT derivable from the checkpoint and stay open (see
-// docs/models/ernie55-dspark-contract.md).
+// Scope honesty: this is the per-block MATH of a stage plus the draft chain tail (feature fold, markov
+// bias chain, confidence head, multimax), cross-checked against the Python oracle. The chain semantics
+// follow the community DSpark driver the official checkpoint validates against (llama.cpp PR #33875; see
+// docs/models/ernie55-dspark-chain.md). How the hyper-connection streams wrap a draft stage stays open
+// (docs/models/ernie55-dspark-contract.md).
 #pragma once
 
 #include "models/ernie55/dspark.hpp"
@@ -59,5 +59,39 @@ std::vector<Vec> dstage_attn(const Geometry& g, const DstageAttn& w, const std::
 /// MXFP4 slices. Same formula as moe_forward.
 Vec dstage_moe(const Pack& p, const Geometry& g, const DsparkStage& st, const DstageMoe& w, const Vec& x,
                std::string& err);
+
+// ------------------------------------------------------------ the draft chain tail
+// Grounded in llama.cpp PR #33875's graph_dspark_ernie + build_dspark_markov_head (validated end-to-end
+// against the official checkpoint: greedy acceptance 0.62-0.73). See docs/models/ernie55-dspark-chain.md.
+
+struct DchainHeads {
+    Mat markov_w1;      ///< [rank][vocab]
+    Mat markov_w2;      ///< [vocab][rank]
+    Vec conf_proj;      ///< [n_embd + rank]
+    Mat feature_proj;   ///< [n_embd][3*n_embd], dequantized from FP8
+    Vec feature_norm;   ///< [n_embd]
+};
+
+bool load_dchain_heads(const Pack& p, const Dspark& d, DchainHeads& w, std::string& err);
+
+/// The feature fold: g = rmsnorm(feature_projection @ feats, feature_norm), where feats is the
+/// concatenation of the target's inputs to layers 41, 42, 43 (the +1 shift of HF's post-layer
+/// dspark_target_layer_ids [40, 41, 42]).
+Vec feature_fold(const Geometry& g, const DchainHeads& w, const Vec& feats);
+
+struct DchainResult {
+    Mat logits;                  ///< [vocab][B]: base + markov bias, then multimax
+    Vec conf;                    ///< [B]: per-position acceptance confidence
+    std::vector<int32_t> drafted;  ///< [B-1]: the in-chain argmax draw conditioning the next position
+};
+
+/// The chain over one draft block of B positions: prev = anchor; at each position i,
+///   m = markov_w1[:, prev];  col_i = base_i + markov_w2 @ m;
+///   conf_i = sigmoid(conf_proj . [hidden_i; m]);  final_i = multimax(col_i);
+///   prev = argmax(final_i) (the next position's conditioning token).
+/// hidden is the B post-norm collapsed states (the lm_head input), base the B raw logit rows, both [B*H]
+/// and [B*V] flat. Multimax keeps llama's masked_fill semantics: multimax(clamp(x, +-1e30)) + (x - clamp).
+DchainResult dstage_chain(const Geometry& g, const DchainHeads& w, const Vec& hidden, const Vec& base,
+                          int32_t anchor);
 
 }  // namespace basalt::models::ernie55::ref

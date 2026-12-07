@@ -12,6 +12,8 @@ writes a binary oracle file (inputs + expected outputs) that ernie55_ref_test co
     i32 Tmoe, f32 xmoe[Tmoe*H], f32 moe[Tmoe*H]
     i32 V, f32 logits_in[V], f32 logits_out[V]
     i32 Td, f32 xd[Td*H], f32 dattn[Td*H], i32 Tdm, f32 xdm[Tdm*H], f32 dmoe[Tdm*H]  (draft stage 0)
+    i32 Tc, f32 feats[3*H], f32 gfold[H], f32 hidden[Tc*H], f32 baseL[Tc*vocab], i32 anchor,
+    f32 finalL[Tc*vocab], f32 conf[Tc], i32 drafted[Tc-1]  (the draft chain tail)
 
 Usage: ernie55_ref_oracle.py PACK OUT_BIN
 """
@@ -445,6 +447,37 @@ def dstage_attn(g, ds, x, pos0=0):
     return out
 
 
+def feature_fold(g, ds, feats):
+    """g = rmsnorm(feature_projection @ feats, feature_norm) (mirrors ref::feature_fold)."""
+    fp = ds.fp8("model.mtp.feature_projection.weight")
+    fn = ds.bf16("model.mtp.feature_norm.weight")
+    return rmsnorm(fp @ feats, fn, g["eps"])
+
+
+def dstage_chain(g, ds, hidden, base, anchor: int):
+    """The draft chain tail over one block (mirrors ref::dstage_chain): per-position markov bias,
+    confidence head, multimax with masked_fill semantics, in-chain argmax conditioning."""
+    w1 = ds.bf16("model.mtp.markov_head.markov_w1.weight")  # [R, V]
+    w2 = ds.bf16("model.mtp.markov_head.markov_w2.weight")  # [V, R]
+    confw = ds.bf16("model.mtp.confidence_head.projection.weight").reshape(-1)  # [H + R]
+    T = len(hidden)
+    prev = anchor
+    final = np.zeros_like(base)
+    conf = np.zeros(T)
+    drafted = np.zeros(T - 1, np.int32)
+    for i in range(T):
+        mvec = w1[:, prev]
+        col = base[i] + w2 @ mvec
+        conf[i] = 1 / (1 + np.exp(-(confw @ np.concatenate([hidden[i], mvec]))))
+        clamped = np.clip(col, -1e30, 1e30)
+        mm = multimax(g["mm"], clamped) + (col - clamped)
+        final[i] = mm
+        if i + 1 < T:
+            prev = int(np.argmax(mm))
+            drafted[i] = prev
+    return final, conf, drafted
+
+
 def dstage_moe(g, ds, stage: int, x):
     """One token through a draft stage's latent MoE + shared expert (mirrors ref::dstage_moe)."""
     m = f"model.mtp.{stage}."
@@ -505,7 +538,9 @@ def main(pack_path: str, out_path: str):
              n_expert=int(m[A + "expert_count"]), n_used=int(m[A + "expert_used_count"]),
              latent=int(m[A + "expert_latent_length"]), ff=int(m[A + "expert_feed_forward_length"]),
              situ_beta=float(m[A + "activation.situ_beta"]), situ_lb=float(m[A + "activation.situ_linear_beta"]),
-             mm=np.array(m[A + "logit_multimax"], dtype=np.float32))
+             mm=np.array(m[A + "logit_multimax"], dtype=np.float32),
+             vocab=int(m[A + "vocab_size"]), rank=int(m[A + "dspark.markov_rank"]),
+             block=int(m[A + "dspark.block_size"]))
     Thc, Tmoe, V = 8, 6, 1024
     streams = rng.standard_normal((Thc, 4, g["H"]))
     fn = pk.deq("blk.0.hc_attn_fn.weight")
@@ -534,6 +569,14 @@ def main(pack_path: str, out_path: str):
     dattn = dstage_attn(g, ds, xd)
     xdm = rng.standard_normal((Tdm, g["H"]))
     dmoe = np.stack([dstage_moe(g, ds, 0, xdm[t]) for t in range(Tdm)])
+    # the DSpark chain: feature fold + the markov/confidence/multimax tail over one draft block
+    Tc = g["block"]
+    feats = rng.standard_normal(3 * g["H"])
+    gfold = feature_fold(g, ds, feats)
+    hidden = rng.standard_normal((Tc, g["H"]))
+    baseL = rng.standard_normal((Tc, g["vocab"])) * 4
+    anchor = 3
+    finalL, conf, drafted = dstage_chain(g, ds, hidden, baseL, anchor)
     with open(out_path, "wb") as f:
         f.write(struct.pack("<i", Th))
         f.write(xh.astype("<f4").tobytes())
@@ -562,8 +605,17 @@ def main(pack_path: str, out_path: str):
         f.write(struct.pack("<i", Tdm))
         f.write(xdm.astype("<f4").tobytes())
         f.write(dmoe.astype("<f4").tobytes())
+        f.write(struct.pack("<i", Tc))
+        f.write(feats.astype("<f4").tobytes())
+        f.write(gfold.astype("<f4").tobytes())
+        f.write(hidden.astype("<f4").tobytes())
+        f.write(baseL.astype("<f4").tobytes())
+        f.write(struct.pack("<i", anchor))
+        f.write(finalL.astype("<f4").tobytes())
+        f.write(conf.astype("<f4").tobytes())
+        f.write(drafted.astype("<i4").tobytes())
     print(f"oracle written: hca {hca.shape}, mla {mla.shape}, idx {idx.shape}, hc {Thc}, moe {moe.shape}, "
-          f"multimax {V}, dspark attn {dattn.shape} moe {dmoe.shape} -> {out_path}")
+          f"multimax {V}, dspark attn {dattn.shape} moe {dmoe.shape} chain {finalL.shape} -> {out_path}")
 
 
 if __name__ == "__main__":
