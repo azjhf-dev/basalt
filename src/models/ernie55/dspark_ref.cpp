@@ -251,8 +251,8 @@ bool load_dstage_moe(const Pack& p, const DsparkStage& st, DstageMoe& w, std::st
     return true;
 }
 
-std::vector<Vec> dstage_attn(const Geometry& g, const DstageAttn& w, const std::vector<Vec>& x,
-                             int64_t pos0) {
+std::vector<Vec> dstage_attn_impl(const Geometry& g, const DstageAttn& w, const std::vector<Vec>& x,
+                                  int64_t pos0, bool causal) {
     const int nh = g.n_head, hd = g.head_dim, og = g.o_groups, ol = g.o_lora, rot = g.rope_dim;
     const int off = hd - rot;
     const float eps = g.rms_eps, scale = 1.f / std::sqrt((float) hd);
@@ -282,15 +282,17 @@ std::vector<Vec> dstage_attn(const Geometry& g, const DstageAttn& w, const std::
     }
     std::vector<Vec> out(T, Vec(g.n_embd, 0.f));
     for (int t = 0; t < T; ++t) {
-        const int j0 = std::max(0, t - g.window + 1);
+        // causal: the sliding window up to t. block-uniform (the grounded draft semantics): every block key.
+        const int j0 = causal ? std::max(0, t - g.window + 1) : 0;
+        const int j1 = causal ? t : T - 1;
         std::vector<Vec> heads(nh, Vec(hd, 0.f));
         for (int h = 0; h < nh; ++h) {
-            Vec scores((size_t) (t - j0 + 1));
-            for (int j = j0; j <= t; ++j)
+            Vec scores((size_t) (j1 - j0 + 1));
+            for (int j = j0; j <= j1; ++j)
                 scores[(size_t) (j - j0)] =
                     dot(q.data() + ((size_t) t * nh + h) * hd, kv[j].data(), hd) * scale;
             const Vec pr = softmax_with_sink(scores, w.sinks[h]);
-            for (int j = j0; j <= t; ++j)
+            for (int j = j0; j <= j1; ++j)
                 for (int d = 0; d < hd; ++d) heads[h][d] += pr[(size_t) (j - j0)] * kv[j][d];
             rope_back_inplace(heads[h].data(), off, pos0 + t, rp);
         }
@@ -321,6 +323,16 @@ std::vector<Vec> dstage_attn(const Geometry& g, const DstageAttn& w, const std::
         out[t] = matvec(w.o_b, oa.data());
     }
     return out;
+}
+
+std::vector<Vec> dstage_attn(const Geometry& g, const DstageAttn& w, const std::vector<Vec>& x,
+                             int64_t pos0) {
+    return dstage_attn_impl(g, w, x, pos0, true);
+}
+
+std::vector<Vec> dstage_attn_block(const Geometry& g, const DstageAttn& w, const std::vector<Vec>& x,
+                                   int64_t pos0) {
+    return dstage_attn_impl(g, w, x, pos0, false);
 }
 
 Vec dstage_moe(const Pack& p, const Geometry& g, const DsparkStage& st, const DstageMoe& w, const Vec& x,
@@ -395,6 +407,110 @@ Vec feature_fold(const Geometry& g, const DchainHeads& w, const Vec& feats) {
     Vec out = matvec(w.feature_proj, feats.data());
     rmsnorm_inplace(out, &w.feature_norm, g.rms_eps);
     return out;
+}
+
+namespace {
+
+// One stage's hyper-connection weights from the raw tensors: mapping_proj stored [4H, n_mix] (the
+// official layout), transposed to the compute layout [n_mix][4H]; scale = cat(alpha_pre/post/res).
+bool load_hc_raw(const Pack& p, const DsparkStage& st, const std::string& prefix, HcWeights& w,
+                 std::string& err) {
+    Mat mp;
+    Vec pre, post, res;
+    if (!draw_mat(p, *need(st, prefix + ".mapping_proj.weight", err), mp, err) ||
+        !draw_vec(p, *need(st, prefix + ".alpha_pre", err), pre, err) ||
+        !draw_vec(p, *need(st, prefix + ".alpha_post", err), post, err) ||
+        !draw_vec(p, *need(st, prefix + ".alpha_res", err), res, err) ||
+        !draw_vec(p, *need(st, prefix + ".bias", err), w.base, err))
+        return false;
+    const int n_mix = mp.cols, dim = mp.rows;
+    w.fn.rows = n_mix;
+    w.fn.cols = dim;
+    w.fn.w.resize((size_t) n_mix * dim);
+    for (int r = 0; r < n_mix; ++r)
+        for (int c = 0; c < dim; ++c) w.fn.w[(size_t) r * dim + c] = mp.w[(size_t) c * n_mix + r];
+    w.scale = {pre[0], post[0], res[0]};
+    return true;
+}
+
+}  // namespace
+
+bool load_dstage_block(const Pack& p, const DsparkStage& st, DstageBlock& w, std::string& err) {
+    return load_dstage_attn(p, st, w.attn, err) && load_dstage_moe(p, st, w.moe, err) &&
+           draw_vec(p, *need(st, "input_layernorm.weight", err), w.attn_norm, err) &&
+           draw_vec(p, *need(st, "post_attention_layernorm.weight", err), w.ffn_norm, err) &&
+           load_hc_raw(p, st, "self_attention_hyper_connection", w.hc_attn, err) &&
+           load_hc_raw(p, st, "mlp_hyper_connection", w.hc_ffn, err);
+}
+
+bool load_dloop_heads(const Pack& p, const Dspark& d, DloopWeights& w, std::string& err) {
+    Mat fn;  // [4H, 4] stored [in, out], like the trunk's hc_head_fn
+    if (!draw_mat(p, d.heads.hc_fn, fn, err) || !draw_vec(p, d.heads.hc_scale, w.hc_head.scale, err) ||
+        !draw_vec(p, d.heads.hc_base, w.hc_head.base, err) ||
+        !draw_vec(p, d.heads.norm, w.norm, err) || !load_dchain_heads(p, d, w.chain, err))
+        return false;
+    const int n_mix = fn.cols, dim = fn.rows;
+    w.hc_head.fn.rows = n_mix;
+    w.hc_head.fn.cols = dim;
+    w.hc_head.fn.w.resize((size_t) n_mix * dim);
+    for (int r = 0; r < n_mix; ++r)
+        for (int c = 0; c < dim; ++c)
+            w.hc_head.fn.w[(size_t) r * dim + c] = fn.w[(size_t) c * n_mix + r];
+    return true;
+}
+
+DloopResult dstage_loop(const Pack& p, const Geometry& g, const Dspark& d, const DloopWeights& w,
+                        const Mat& tok_embd, const Mat& lm_head, int32_t anchor, int64_t pos0,
+                        std::string& err) {
+    const int B = g.dspark_block, H = g.n_embd, hc = g.hc_mult, V = g.n_vocab;
+    DloopResult r;
+    // block input: [anchor, noise x (B-1)] through the target embeddings, repeated to the hc streams
+    std::vector<std::vector<Vec>> streams(B);
+    for (int t = 0; t < B; ++t) {
+        const int32_t tok = t == 0 ? anchor : g.dspark_noise_token;
+        if (tok < 0 || tok >= tok_embd.rows) {
+            err = "draft block token id out of range";
+            return r;
+        }
+        Vec e(tok_embd.row(tok), tok_embd.row(tok) + H);
+        streams[t].assign(hc, e);
+    }
+    std::vector<Vec> x(B), y(B);
+    for (size_t s = 0; s < w.stages.size(); ++s) {
+        const DstageBlock& sb = w.stages[s];
+        std::vector<HcMixes> m(B);
+        for (int t = 0; t < B; ++t) {
+            m[t] = hc_mixes(g, sb.hc_attn, streams[t]);
+            x[t] = hc_combine_pre(streams[t], m[t].pre);
+            rmsnorm_inplace(x[t], &sb.attn_norm, g.rms_eps);
+        }
+        y = dstage_attn_block(g, sb.attn, x, pos0);
+        for (int t = 0; t < B; ++t) streams[t] = hc_post_combine(y[t], streams[t], m[t].post, m[t].comb);
+        for (int t = 0; t < B; ++t) {
+            m[t] = hc_mixes(g, sb.hc_ffn, streams[t]);
+            x[t] = hc_combine_pre(streams[t], m[t].pre);
+            rmsnorm_inplace(x[t], &sb.ffn_norm, g.rms_eps);
+        }
+        for (int t = 0; t < B; ++t) {
+            y[t] = dstage_moe(p, g, d.stages[s], sb.moe, x[t], err);
+            if (y[t].empty()) return r;
+        }
+        for (int t = 0; t < B; ++t) streams[t] = hc_post_combine(y[t], streams[t], m[t].post, m[t].comb);
+    }
+    Vec hidden_flat, base_flat;
+    for (int t = 0; t < B; ++t) {
+        Vec h = hc_head(g, w.hc_head, streams[t]);
+        rmsnorm_inplace(h, &w.norm, g.rms_eps);
+        r.hidden.push_back(h);
+        const Vec lg = matvec(lm_head, h.data());
+        hidden_flat.insert(hidden_flat.end(), h.begin(), h.end());
+        base_flat.insert(base_flat.end(), lg.begin(), lg.end());
+    }
+    r.logits.rows = V;
+    r.logits.cols = B;
+    r.logits.w = base_flat;
+    r.chain = dstage_chain(g, w.chain, hidden_flat, base_flat, anchor);
+    return r;
 }
 
 DchainResult dstage_chain(const Geometry& g, const DchainHeads& w, const Vec& hidden, const Vec& base,

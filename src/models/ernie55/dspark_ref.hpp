@@ -52,8 +52,16 @@ bool load_dstage_moe(const Pack& p, const DsparkStage& st, DstageMoe& w, std::st
 
 /// The compressor-free HCA block of one draft stage over x[0..T) (post input-norm hidden states), rope at
 /// positions pos0..pos0+T-1: causal sliding-window attention with sinks, VHA postmix, gated o-projection.
+/// (The grounded DRAFT attention is the block-uniform variant below; this causal form stays for the
+/// iteration-14 cross-check.)
 std::vector<Vec> dstage_attn(const Geometry& g, const DstageAttn& w, const std::vector<Vec>& x,
                              int64_t pos0);
+
+/// The draft block's real attention: block-uniform, non-causal inside the block (llama.cpp PR #33875:
+/// the whole block shares the anchor's mask row; every block query sees the prefix plus EVERY block key).
+/// In the block-only reference there is no prefix, so each query attends to all T block keys + sinks.
+std::vector<Vec> dstage_attn_block(const Geometry& g, const DstageAttn& w, const std::vector<Vec>& x,
+                                   int64_t pos0);
 
 /// One token through a draft stage's latent MoE + shared expert; experts decoded from the stage's raw
 /// MXFP4 slices. Same formula as moe_forward.
@@ -93,5 +101,45 @@ struct DchainResult {
 /// and [B*V] flat. Multimax keeps llama's masked_fill semantics: multimax(clamp(x, +-1e30)) + (x - clamp).
 DchainResult dstage_chain(const Geometry& g, const DchainHeads& w, const Vec& hidden, const Vec& base,
                           int32_t anchor);
+
+// ------------------------------------------------------------ the full draft block (iteration 16)
+// The end-to-end draft pass over one block, with the hyper-connection stream plumbing the trunk ref
+// already implements (hc_mixes/hc_combine_pre/hc_post_combine/hc_head) and the per-stage tensors read
+// from dspark/raw: input/post_attention layernorms and the self_attention/mlp hyper_connection pieces
+// (mapping_proj stored [4H, 24], transposed here; scale = cat(alpha_pre, alpha_post, alpha_res)).
+
+struct DstageBlock {
+    DstageAttn attn;
+    DstageMoe moe;
+    Vec attn_norm, ffn_norm;
+    HcWeights hc_attn, hc_ffn;
+};
+
+bool load_dstage_block(const Pack& p, const DsparkStage& st, DstageBlock& w, std::string& err);
+
+struct DloopWeights {
+    std::vector<DstageBlock> stages;   ///< in stage order (0, 1, 2)
+    HcWeights hc_head;                 ///< the drafter's mhc_contract head (fn transposed to [4][4H])
+    Vec norm;                          ///< model.mtp.norm
+    DchainHeads chain;
+};
+
+/// Loads the shared head pieces (hc_head, final norm, chain heads). Stages load per stage.
+bool load_dloop_heads(const Pack& p, const Dspark& d, DloopWeights& w, std::string& err);
+
+struct DloopResult {
+    std::vector<Vec> hidden;   ///< [B][H]: hc_head collapse + final norm (the lm_head input)
+    Mat logits;                ///< [V][B]: the raw lm_head output the chain consumes
+    DchainResult chain;        ///< the chain tail over those logits
+};
+
+/// The full draft pass: tokens [anchor, noise_token x (B-1)] through the TARGET's embeddings (tok_embd
+/// [vocab][H], lm_head [vocab][H]), each embedding repeated to the hc streams; per stage, hc_pre ->
+/// attn_norm -> block-uniform attention -> hc_post -> hc_pre -> ffn_norm -> latent MoE -> hc_post; then
+/// the mhc head collapse, final norm, lm_head, and the chain tail. pos0 is the anchor's sequence
+/// position (rope base for the block).
+DloopResult dstage_loop(const Pack& p, const Geometry& g, const Dspark& d, const DloopWeights& w,
+                        const Mat& tok_embd, const Mat& lm_head, int32_t anchor, int64_t pos0,
+                        std::string& err);
 
 }  // namespace basalt::models::ernie55::ref

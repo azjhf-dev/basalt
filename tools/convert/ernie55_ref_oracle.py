@@ -14,6 +14,8 @@ writes a binary oracle file (inputs + expected outputs) that ernie55_ref_test co
     i32 Td, f32 xd[Td*H], f32 dattn[Td*H], i32 Tdm, f32 xdm[Tdm*H], f32 dmoe[Tdm*H]  (draft stage 0)
     i32 Tc, f32 feats[3*H], f32 gfold[H], f32 hidden[Tc*H], f32 baseL[Tc*vocab], i32 anchor,
     f32 finalL[Tc*vocab], f32 conf[Tc], i32 drafted[Tc-1]  (the draft chain tail)
+    i32 Tb, i32 anchor2, f32 dhidden[Tb*H], f32 dlogits[Tb*vocab], f32 dfinal[Tb*vocab], f32 dconf[Tb],
+    i32 ddrafted[Tb-1]  (the full draft block end to end)
 
 Usage: ernie55_ref_oracle.py PACK OUT_BIN
 """
@@ -403,12 +405,13 @@ class Dspark:
         return out
 
 
-def dstage_attn(g, ds, x, pos0=0):
-    """One draft stage's compressor-free HCA block (mirrors ref::dstage_attn)."""
+def dstage_attn(g, ds, x, pos0=0, stage=0, causal=True):
+    """One draft stage's compressor-free HCA block (mirrors ref::dstage_attn/_block). causal=False is the
+    grounded draft semantics: block-uniform, every query attends to every block key."""
     nh, hd, H = g["nh"], g["hd"], g["H"]
     ql, eps, win = g["q_lora"], g["eps"], g["window"]
     og, ol, rot = g["o_groups"], g["o_lora"], g["rot"]
-    m = "model.mtp.0."
+    m = f"model.mtp.{stage}."
     q_a, q_b = ds.fp8(m + "self_attn.linear_q_down_proj.weight"), ds.fp8(m + "self_attn.linear_q_up_proj.weight")
     kvw, o_a, o_b = ds.fp8(m + "self_attn.linear_kv_proj.weight"), ds.fp8(m + "self_attn.linear_o_group_proj"),         ds.fp8(m + "self_attn.o_proj.weight")
     gatew = ds.fp8(m + "self_attn.gate_proj.weight")
@@ -430,8 +433,8 @@ def dstage_attn(g, ds, x, pos0=0):
     out = np.zeros((T, H), np.float64)
     scale = 1 / np.sqrt(hd)
     for t in range(T):
-        j0 = max(0, t - win + 1)
-        keys = kv[j0:t + 1]
+        j0 = max(0, t - win + 1) if causal else 0
+        keys = kv[j0:t + 1] if causal else kv
         s = (q[t] @ keys.T) * scale
         p = np.stack([softmax_sink(s[h], sinks[h]) for h in range(nh)])
         heads = p @ keys
@@ -476,6 +479,48 @@ def dstage_chain(g, ds, hidden, base, anchor: int):
             prev = int(np.argmax(mm))
             drafted[i] = prev
     return final, conf, drafted
+
+
+def dstage_hc(g, ds, stage: int, kind: str):
+    """One stage's hyper-connection weights: (fn [24, 4H], scale [3], base [24]); mapping_proj stored
+    [4H, 24], transposed here (mirrors load_hc_raw)."""
+    m = f"model.mtp.{stage}.{kind}_hyper_connection."
+    mp = ds.f32(m + "mapping_proj.weight")
+    scale = np.array([ds.f32(m + "alpha_pre")[0], ds.f32(m + "alpha_post")[0], ds.f32(m + "alpha_res")[0]])
+    return mp.T.copy(), scale, ds.f32(m + "bias")
+
+
+def dstage_loop(g, ds, pk, anchor: int, pos0=0):
+    """The full draft block (mirrors ref::dstage_loop): [anchor, noise x (B-1)] through the target
+    embeddings, 3 hc-wrapped stages with block-uniform attention, mhc head + norm, lm_head."""
+    B, H = g["block"], g["H"]
+    emb, lm = pk.deq("token_embd.weight"), pk.deq("output.weight")
+    streams = [np.stack([emb[anchor if t == 0 else g["noise"]].astype(np.float64)] * 4) for t in range(B)]
+    for s in range(3):
+        fn, scale, base = dstage_hc(g, ds, s, "self_attention")
+        an = ds.bf16(f"model.mtp.{s}.input_layernorm.weight")
+        mixes = [hc_mixes(g, fn, scale, base, streams[t]) for t in range(B)]
+        xs = np.stack([
+            rmsnorm((mixes[t][0][:, None] * streams[t]).sum(axis=0), an, g["eps"]) for t in range(B)
+        ])
+        y = dstage_attn(g, ds, xs, pos0, stage=s, causal=False)
+        streams = [hc_post_combine(y[t], streams[t], mixes[t][1], mixes[t][2]) for t in range(B)]
+        fn, scale, base = dstage_hc(g, ds, s, "mlp")
+        fnorm = ds.bf16(f"model.mtp.{s}.post_attention_layernorm.weight")
+        mixes = [hc_mixes(g, fn, scale, base, streams[t]) for t in range(B)]
+        ys = [
+            dstage_moe(g, ds, s,
+                       rmsnorm((mixes[t][0][:, None] * streams[t]).sum(axis=0), fnorm, g["eps"]))
+            for t in range(B)
+        ]
+        streams = [hc_post_combine(ys[t], streams[t], mixes[t][1], mixes[t][2]) for t in range(B)]
+    hfn = ds.f32("model.mtp.mhc_contract.hc_head_fn").T.copy()
+    hscale, hbase = ds.f32("model.mtp.mhc_contract.hc_head_scale"), ds.f32("model.mtp.mhc_contract.hc_head_base")
+    dnorm = ds.bf16("model.mtp.norm.weight")
+    hidden = np.stack([
+        rmsnorm(hc_head(g, hfn, hscale, hbase, streams[t]), dnorm, g["eps"]) for t in range(B)
+    ])
+    return hidden, np.stack([lm @ hidden[t] for t in range(B)])
 
 
 def dstage_moe(g, ds, stage: int, x):
@@ -540,7 +585,7 @@ def main(pack_path: str, out_path: str):
              situ_beta=float(m[A + "activation.situ_beta"]), situ_lb=float(m[A + "activation.situ_linear_beta"]),
              mm=np.array(m[A + "logit_multimax"], dtype=np.float32),
              vocab=int(m[A + "vocab_size"]), rank=int(m[A + "dspark.markov_rank"]),
-             block=int(m[A + "dspark.block_size"]))
+             block=int(m[A + "dspark.block_size"]), noise=int(m[A + "dspark.noise_token_id"]))
     Thc, Tmoe, V = 8, 6, 1024
     streams = rng.standard_normal((Thc, 4, g["H"]))
     fn = pk.deq("blk.0.hc_attn_fn.weight")
@@ -577,6 +622,10 @@ def main(pack_path: str, out_path: str):
     baseL = rng.standard_normal((Tc, g["vocab"])) * 4
     anchor = 3
     finalL, conf, drafted = dstage_chain(g, ds, hidden, baseL, anchor)
+    # the full draft block end to end: embeddings -> 3 stages -> head -> logits -> chain
+    anchor2 = 5
+    dhidden, dlogits = dstage_loop(g, ds, pk, anchor2)
+    dfinal, dconf, ddrafted = dstage_chain(g, ds, dhidden, dlogits, anchor2)
     with open(out_path, "wb") as f:
         f.write(struct.pack("<i", Th))
         f.write(xh.astype("<f4").tobytes())
@@ -614,8 +663,16 @@ def main(pack_path: str, out_path: str):
         f.write(finalL.astype("<f4").tobytes())
         f.write(conf.astype("<f4").tobytes())
         f.write(drafted.astype("<i4").tobytes())
+        f.write(struct.pack("<i", Tc))
+        f.write(struct.pack("<i", anchor2))
+        f.write(dhidden.astype("<f4").tobytes())
+        f.write(dlogits.astype("<f4").tobytes())
+        f.write(dfinal.astype("<f4").tobytes())
+        f.write(dconf.astype("<f4").tobytes())
+        f.write(ddrafted.astype("<i4").tobytes())
     print(f"oracle written: hca {hca.shape}, mla {mla.shape}, idx {idx.shape}, hc {Thc}, moe {moe.shape}, "
-          f"multimax {V}, dspark attn {dattn.shape} moe {dmoe.shape} chain {finalL.shape} -> {out_path}")
+          f"multimax {V}, dspark attn {dattn.shape} moe {dmoe.shape} chain {finalL.shape} "
+          f"loop {dlogits.shape} -> {out_path}")
 
 
 if __name__ == "__main__":

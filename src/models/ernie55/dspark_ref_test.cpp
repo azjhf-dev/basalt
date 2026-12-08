@@ -111,6 +111,17 @@ int main(int argc, char** argv) {
     b.read(want_conf.data(), want_conf.size());
     std::vector<int32_t> want_drafted((size_t) Tc - 1);
     b.read(want_drafted.data(), want_drafted.size());
+    int Tb, anchor2;
+    b.read(&Tb, 1);
+    b.read(&anchor2, 1);
+    std::vector<float> want_hidden((size_t) Tb * H), want_logits((size_t) Tb * V),
+        want_final2((size_t) Tb * V), want_conf2(Tb);
+    b.read(want_hidden.data(), want_hidden.size());
+    b.read(want_logits.data(), want_logits.size());
+    b.read(want_final2.data(), want_final2.size());
+    b.read(want_conf2.data(), want_conf2.size());
+    std::vector<int32_t> want_drafted2((size_t) Tb - 1);
+    b.read(want_drafted2.data(), want_drafted2.size());
 
     std::vector<Vec> x(Td, Vec(H));
     for (int t = 0; t < Td; ++t)
@@ -148,6 +159,50 @@ int main(int argc, char** argv) {
     const double d_conf = max_rel_diff(chain.conf.data(), want_conf.data(), want_conf.size());
     check(d_conf < 1e-5, "chain confidence vs oracle, max rel " + std::to_string(d_conf));
     check(chain.drafted == want_drafted, "chain drafted tokens diverge from the oracle's");
+
+    // the full draft block end to end: embeddings -> 3 hc-wrapped stages -> head -> logits -> chain
+    ref::DloopWeights lw;
+    lw.stages.resize(d.stages.size());
+    for (size_t s = 0; s < d.stages.size(); ++s)
+        check(ref::load_dstage_block(p, d.stages[s], lw.stages[s], err),
+              "load_dstage_block stage " + std::to_string(s) + ": " + err);
+    check(ref::load_dloop_heads(p, d, lw, err), "load_dloop_heads: " + err);
+    check(lw.hc_head.fn.rows == 4 && lw.hc_head.fn.cols == 4 * H, "mhc head fn shape");
+    check(lw.stages[0].hc_attn.fn.rows == 24 && lw.stages[0].hc_attn.fn.cols == 4 * H,
+          "stage hc mapping_proj transposed");
+    check((int) lw.norm.size() == H, "drafter norm shape");
+    ref::Mat tok_embd, lm_head;
+    const TensorRef* te = p.find("token_embd.weight");
+    const TensorRef* oh = p.find("output.weight");
+    check(te != nullptr && oh != nullptr, "pack token_embd/output tensors");
+    if (te && oh) {
+        check(ref::read_mat(argv[1], *te, tok_embd, err), "read token_embd: " + err);
+        check(ref::read_mat(argv[1], *oh, lm_head, err), "read output: " + err);
+        check(tok_embd.rows == V && tok_embd.cols == H, "token_embd shape");
+        check(lm_head.rows == V && lm_head.cols == H, "output head shape");
+        const ref::DloopResult loop =
+            ref::dstage_loop(p, p.geo, d, lw, tok_embd, lm_head, anchor2, 0, err);
+        check(!loop.hidden.empty(), "dstage_loop: " + err);
+        if (!loop.hidden.empty()) {
+            std::vector<float> got_hidden((size_t) Tb * H);
+            for (int t = 0; t < Tb; ++t)
+                std::copy(loop.hidden[t].begin(), loop.hidden[t].end(),
+                          got_hidden.begin() + (size_t) t * H);
+            const double d_hidden = max_rel_diff(got_hidden.data(), want_hidden.data(), got_hidden.size());
+            check(d_hidden < 2e-3, "loop hidden vs oracle, max rel " + std::to_string(d_hidden));
+            const double d_logits = max_rel_diff(loop.logits.w.data(), want_logits.data(), want_logits.size());
+            check(d_logits < 2e-3, "loop logits vs oracle, max rel " + std::to_string(d_logits));
+            const double d_final2 =
+                max_rel_diff(loop.chain.logits.w.data(), want_final2.data(), want_final2.size());
+            check(d_final2 < 2e-3, "loop chain logits vs oracle, max rel " + std::to_string(d_final2));
+            const double d_conf2 = max_rel_diff(loop.chain.conf.data(), want_conf2.data(), want_conf2.size());
+            check(d_conf2 < 1e-4, "loop confidence vs oracle, max rel " + std::to_string(d_conf2));
+            check(loop.chain.drafted == want_drafted2, "loop drafted tokens diverge from the oracle's");
+            std::fprintf(stderr,
+                         "draft loop vs oracle max rel |diff|: hidden %.3g  logits %.3g  chain %.3g\n",
+                         d_hidden, d_logits, d_final2);
+        }
+    }
 
     std::fprintf(stderr, "draft stage vs oracle max rel |diff|: attn %.3g  moe %.3g  fold %.3g  chain %.3g\n",
                  d_attn, d_moe, d_fold, d_final);

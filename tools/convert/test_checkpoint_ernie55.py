@@ -216,7 +216,9 @@ class TinyCheckpoint:
             "dspark_block_size": 7, "dspark_markov_rank": 256, "dspark_target_layer_ids": [0, 1, 2],
             # the real model's stages are layers 40-42; the tiny checkpoint keeps them in range so the
             # runtime contract (targets < block_count) accepts the synthetic pack too
-            "dspark_noise_token_id": 1024, "bos_token_id": 1, "eos_token_id": 2, "pad_token_id": 0,
+            # the real config's noise id is 1024; the tiny vocab is 512, so the tiny fixture uses 9 (the
+            # draft/verify loop actually embeds the noise token, unlike the real checkpoint's 201216 vocab)
+            "dspark_noise_token_id": 9, "bos_token_id": 1, "eos_token_id": 2, "pad_token_id": 0,
         }), encoding="utf-8")
         (d / "tokenizer.json").write_text(json.dumps({
             "model": {"type": "BPE", "byte_fallback": True, "vocab": {"a": 3, "b": 4, "c": 5, "d": 6, "e": 7, "ab": 8},
