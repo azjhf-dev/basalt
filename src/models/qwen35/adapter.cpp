@@ -134,50 +134,126 @@ public:
 
     const model::ModelDesc& desc() const override { return desc_; }
 
-    // LORASCALE (docs/lora.md's runtime scale): the adapter's scale re-armed between requests, 0 switching it off.
+    // LORASCALE (docs/lora.md's runtime scale): the active adapter's scale re-armed between requests, 0 off.
     bool set_lora_scale(float user_scale, std::string& err) override {
-        if (lora_.pairs().empty()) {
-            err = "qwen35: no --lora adapter is loaded";
+        if (active_.empty()) {
+            err = "qwen35: no LoRA adapter is active (LORALIST names the loaded ones, LORAUSE picks)";
             return false;
         }
-        if (!lora_.set_user_scale(user_scale)) {
+        dense::LoraAdapter& ad = loras_[active_];
+        if (!ad.set_user_scale(user_scale)) {
             err = "qwen35: the LoRA scale is 0 or more";
             return false;
         }
-        dense::sync_lora_scale(*model_);
-        basalt::log::info("basalt qwen35", "lora: scale re-armed to %.4g (user scale %.4g)", (double) lora_.scale(),
-                          (double) lora_.user_scale());
+        dense::sync_lora_scale(*model_, ad);
+        basalt::log::info("basalt qwen35", "lora: '%s' scale re-armed to %.4g (user scale %.4g)", active_.c_str(),
+                          (double) ad.scale(), (double) ad.user_scale());
         return true;
     }
 
-    // LORASWAP (docs/lora.md's hot-swap): the adapter file changed without a model reload.  The new file is
-    // validated host-side before the running adapter is touched; the device copies and scratch are freed
-    // (detach_lora), the validated adapter moves in and uploads (attach_lora).  An empty path unloads.
+    // LORASWAP (docs/lora.md's hot-swap): the active adapter's file changed without a model reload.  The new
+    // file is validated host-side before the running adapter is touched; its slot leaves (detach_lora), the
+    // validated adapter moves in under the same name and uploads.  An empty path unloads the active one.
     bool swap_lora(const std::string& path, float user_scale, std::string& err) override {
+        if (active_.empty()) {
+            err = "qwen35: no LoRA adapter is active (LORALOAD adds one)";
+            return false;
+        }
         if (user_scale < 0.0f) {
             err = "qwen35: the LoRA scale is 0 or more";
             return false;
         }
-        if (path.empty()) {
-            if (lora_.pairs().empty()) {
-                err = "qwen35: no --lora adapter is loaded";
-                return false;
-            }
-            lora_ = dense::LoraAdapter{};
-            dense::detach_lora(*model_);
-            basalt::log::info("basalt qwen35", "lora: adapter unloaded, the device copies and scratch freed");
-            return true;
+        if (path.empty()) return unload_lora(active_, err);
+        dense::LoraAdapter nu;
+        if (!nu.load(path, "qwen35", geo_own_, user_scale, err)) return false;   // the running adapter is untouched
+        dense::detach_lora(*model_, active_);
+        loras_[active_] = std::move(nu);   // the map node holds its address, so m.o.lora stays valid
+        if (!dense::attach_lora(*model_, loras_[active_], active_, err)) return false;   // unloaded now; the error says why
+        if (!dense::use_lora(*model_, active_)) return false;   // the fresh slot lands inactive (active was -1)
+        size_t npairs = 0;
+        for (const dense::LoraPair& p : loras_[active_].pairs()) npairs += p.a != nullptr;
+        basalt::log::info("basalt qwen35", "lora: '%s' swapped in %zu projections, rank %d, scale %.4g from %s",
+                          active_.c_str(), npairs, loras_[active_].rank(), (double) loras_[active_].scale(), path.c_str());
+        return true;
+    }
+
+    // LORALOAD (docs/lora.md's multi-adapter): another adapter resident beside the active one.  The first one
+    // loaded turns active; the rest sit on the card until LORAUSE.
+    bool load_lora(const std::string& name, const std::string& path, float user_scale, std::string& err) override {
+        if (name.empty() || name == "off" || name.find(' ') != std::string::npos) {
+            err = "qwen35: an adapter name (one word, not 'off')";
+            return false;
+        }
+        if (user_scale < 0.0f) {
+            err = "qwen35: the LoRA scale is 0 or more";
+            return false;
+        }
+        if (loras_.count(name)) {
+            err = "qwen35: an adapter named '" + name + "' is loaded already (LORASWAP replaces, LORAUNLOAD frees)";
+            return false;
         }
         dense::LoraAdapter nu;
-        if (!nu.load(path, "qwen35", *geo_, user_scale, err)) return false;   // the running adapter is untouched
-        dense::detach_lora(*model_);
-        lora_ = std::move(nu);
-        if (!dense::attach_lora(*model_, err)) return false;   // unloaded now; the error says why
-        size_t npairs = 0;
-        for (const dense::LoraPair& p : lora_.pairs()) npairs += p.a != nullptr;
-        basalt::log::info("basalt qwen35", "lora: swapped in %zu projections, rank %d, scale %.4g from %s", npairs,
-                          lora_.rank(), (double) lora_.scale(), path.c_str());
+        if (!nu.load(path, "qwen35", geo_own_, user_scale, err)) return false;
+        auto it = loras_.emplace(name, std::move(nu)).first;
+        if (!dense::attach_lora(*model_, it->second, name, err)) {
+            loras_.erase(it);
+            return false;
+        }
+        if (active_.empty()) {
+            active_ = name;
+            dense::set_lora_ptr(*model_, &it->second);
+            dense::use_lora(*model_, name);
+        }
+        basalt::log::info("basalt qwen35", "lora: '%s' loaded from %s%s", name.c_str(), path.c_str(),
+                          active_ == name ? " (active)" : "");
         return true;
+    }
+
+    // LORAUSE <name>|off: the active adapter switched between resident ones, nothing re-uploaded.
+    bool use_lora(const std::string& name, std::string& err) override {
+        if (name.empty()) {
+            active_ = "";
+            dense::set_lora_ptr(*model_, nullptr);
+            dense::use_lora(*model_, "");
+            return true;
+        }
+        auto it = loras_.find(name);
+        if (it == loras_.end()) {
+            err = "qwen35: no adapter named '" + name + "' (LORALIST names them)";
+            return false;
+        }
+        active_ = name;
+        dense::set_lora_ptr(*model_, &it->second);
+        dense::use_lora(*model_, name);
+        return true;
+    }
+
+    // LORAUNLOAD <name>: a resident adapter's device copies freed.
+    bool unload_lora(const std::string& name, std::string& err) override {
+        auto it = loras_.find(name);
+        if (it == loras_.end()) {
+            err = "qwen35: no adapter named '" + name + "' (LORALIST names them)";
+            return false;
+        }
+        dense::detach_lora(*model_, name);
+        if (active_ == name) {
+            active_ = "";
+            dense::set_lora_ptr(*model_, nullptr);
+        }
+        loras_.erase(it);
+        basalt::log::info("basalt qwen35", "lora: '%s' unloaded, the device copies freed", name.c_str());
+        return true;
+    }
+
+    // LORALIST's answer: each resident adapter's name, rank and scale, the active one marked.
+    std::string list_lora() const override {
+        std::string out;
+        for (const auto& [n, a] : loras_) {
+            if (!out.empty()) out += "; ";
+            out += n + " rank " + std::to_string(a.rank()) + " scale " + std::to_string((double) a.scale());
+            if (n == active_) out += " (active)";
+        }
+        return out;
     }
 
     std::string gpu_report(int card) const override {
@@ -198,8 +274,9 @@ public:
 
     model::Result attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) override {
         if (std::string err; !dense::attach_drafter(*model_, err)) return {model::Status::Error, err};
-        if (!lora_.pairs().empty())
-            if (std::string err; !dense::attach_lora(*model_, err)) return {model::Status::Error, err};
+        if (!active_.empty())
+            if (std::string err; !dense::attach_lora(*model_, loras_[active_], active_, err))
+                return {model::Status::Error, err};
         if (stage_.device >= 0) {
             std::string err;
             if (!dense::warm_prompt_split(*model_, err)) return {model::Status::Error, err};
@@ -221,6 +298,7 @@ private:
         desc_ = describe_meta(gg);
         dense::Geometry g = geometry(gg, err);
         if (!err.empty()) return false;
+        geo_own_ = g;   // the runtime LoRA commands re-validate adapters against it long after this call
         // the rope scaling of the run (rope_flags.hpp): the model's own base and trained context, the pack's keys, the flags
         g.rope.scaling.freq_base = g.rope.theta;
         g.rope.scaling.orig_ctx = (double) (g.context_length > 0 ? g.context_length : 262144);
@@ -248,13 +326,15 @@ private:
                 err = "qwen35: --lora does not run multi-card yet (the second card would need its own adapter copy)";
                 return false;
             }
-            if (!lora_.load(req.lora, "qwen35", g, req.lora_scale, err)) return false;
-            o.lora = &lora_;
+            dense::LoraAdapter nu;
+            if (!nu.load(req.lora, "qwen35", g, req.lora_scale, err)) return false;
+            active_ = "default";
+            o.lora = &loras_.emplace(active_, std::move(nu)).first->second;   // the map node holds its address
             size_t npairs = 0;
-            for (const dense::LoraPair& p : lora_.pairs()) npairs += p.a != nullptr;
+            for (const dense::LoraPair& p : o.lora->pairs()) npairs += p.a != nullptr;
             basalt::log::info("basalt qwen35", "lora: %zu adapted projections, rank %d, scale %.4g, %.2f MiB from %s%s", npairs,
-                              lora_.rank(), (double) lora_.scale(), (double) lora_.bytes() / 1048576.0, req.lora.c_str(),
-                              lora_.alpha_defaulted() ? "; the file has no alpha, the scale is --lora-scale alone" : "");
+                              o.lora->rank(), (double) o.lora->scale(), (double) o.lora->bytes() / 1048576.0, req.lora.c_str(),
+                              o.lora->alpha_defaulted() ? "; the file has no alpha, the scale is --lora-scale alone" : "");
         }
         const bool want_block = o.drafter == dense::Drafter::Block, want_mtp = o.drafter == dense::Drafter::Mtp;
         dense::BlockDrafter bd_meta;
@@ -716,7 +796,9 @@ private:
     const dense::Options* opt_ = nullptr;
     const dense::BlockDrafter* bd_ = nullptr;
     const model::LoadRequest* req_ = nullptr;
-    dense::LoraAdapter lora_;          // --lora's adapter (host-mapped until the device upload lands)
+    std::map<std::string, dense::LoraAdapter> loras_;   // the resident adapters by name (--lora's is "default")
+    std::string active_;                                // the one forward applies ("": none)
+    dense::Geometry geo_own_{};                         // the pack's geometry, kept for the runtime LoRA commands
 };
 
 class Adapter final : public model::ModelAdapter {

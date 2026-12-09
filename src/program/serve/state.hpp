@@ -157,6 +157,20 @@ public:
         e = "no LoRA adapter is loaded";
         return false;
     }
+    /// LORALOAD / LORAUSE / LORAUNLOAD / LORALIST's reach into the loaded model (docs/lora.md's multi-adapter).
+    virtual bool load_lora(const std::string& name, const std::string& path, float user_scale, std::string& e) {
+        e = "no LoRA adapter is loaded";
+        return false;
+    }
+    virtual bool use_lora(const std::string& name, std::string& e) {
+        e = "no LoRA adapter is loaded";
+        return false;
+    }
+    virtual bool unload_lora(const std::string& name, std::string& e) {
+        e = "no LoRA adapter is loaded";
+        return false;
+    }
+    virtual std::string list_lora() const { return {}; }
     // ---- the console's figures (console_stats.hpp), once the server sends STATS
     ConsoleStats stats{};
     /// The model's expert counts so far (none for a dense model).

@@ -195,8 +195,8 @@ void note(const LoraDev* d, int T, int kernels_n) {
 // layer il's adapter pairs (one per target, the unadapted ones null), null when the run has no adapter; the
 // drafter's layers pass il -1 and so never see one (the target verifies: its output stays the pack's exact output)
 const LoraDev* lora_layer(Model& m, int il) {
-    if (il < 0 || m.lora_w.empty()) return nullptr;
-    const LoraDev* lw = m.lora_w[(size_t) il].data();
+    if (il < 0 || m.lora_active < 0) return nullptr;
+    const LoraDev* lw = m.lora_slots[(size_t) m.lora_active].layers[(size_t) il].data();
     // a zero scale is the adapter switched off at runtime (set_user_scale + sync_lora_scale): every product and
     // path behaves as if none were attached, the fused epilogues back on and no delta launches
     for (int t = 0; t < kLoraTargets; ++t)

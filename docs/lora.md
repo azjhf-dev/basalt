@@ -3,7 +3,7 @@
 Fork-only feature branch: `lora-adapter` on azjhf-dev/basalt. Nothing here is proposed upstream.
 Pinned base: jesdga95/basalt @ `d0f35a8f` (`git describe`: v0.5.7-157-gd0f35a8f, 2026-11-26).
 
-Status: **iteration 11 (hot-swap: `LoraAdapter` gained `reset()` and moves, `load()` now always starts empty, `dense::detach_lora` frees the adapter's device copies and scratch - and out of the model's `owned` list, so no double free at destruction - and the model adapter's new `swap_lora` virtual validates the new file host-side before the running adapter is touched, so a failed swap keeps it; the serve protocol takes `LORASWAP <path> [scale]` between requests and batch windows, `LORASWAP off` unloads and frees the VRAM, and replies `LORASWAP ok` / `LORASWAP off` or `ERR <why>`; lora_test check 16 covers reload/move/unload, the host gate is 16/16 and warning-free). Iteration 10the control channel for iteration 9's runtime scale: `basalt serve` takes `LORASCALE <s>` between requests and batch windows - refused while slots decode, like VRAM/PROBE - re-arms the loaded adapter through the model adapter's new `set_lora_scale` virtual (qwen35's override calls `set_user_scale` + `sync_lora_scale`), and replies `LORASCALE <s>` or `ERR <why>`; `LORASCALE 0` is the adapter off. The other models' default refuses with "no LoRA adapter"). Iteration 9runtime scale: `LoraAdapter::set_user_scale` re-arms (alpha / rank) x user_scale without reloading the file - a negative value refused, 0 switching the adapter off - and `sync_lora_scale` re-reads it into every device copy, the scale being a kernel argument rather than device data; forward's `lora_layer` treats a zero scale as no adapter at all, so the fused epilogues come back and no delta launches happen. lora_test gains checks 13-15; the host-only CPU gate passes 15/15 and forward.cpp/model.cpp syntax-check against the CUDA stub. No control channel calls it yet - the serve-time endpoint is the remaining half). Iteration 8lora_test gains checks 9-12 - multi-row apply, F32 factors, rank-mismatch refusal, ffn_down/attn_output shapes - and the CPU gate now builds and runs host-only with plain g++, no CUDA toolchain; command in the iterations list). Iteration 7 (the gold anchor: tools/lora/gold_peft.py dumps the HF+PEFT BF16 runs in the BSLOGIT1 format, and parity.py --mode compare diffs any two engines' dump pairs offline - verified end to end on synthetic dumps of both containers). Iteration 6 (5090 runbook in this file + BASALT_LORA_STATS launch/row/FLOP counters in the dense forward, so the first real run measures the cost estimate). Iteration 5 (per-position logit deltas: `--diag-logits` gained a self-describing header and parity.py a `logits` mode that diffs (adapted − base) log-probs per position against llama-perplexity's `--kl-divergence-base` dumps; flag spellings verified against the pinned llama.cpp tree; the build and parity run still wait on a CUDA box). Iteration 4 (planner accounting; parity.py drives the real `basalt generate --model --tokens ids --max-new` CLI and reads its `T <id>` lines, with llama-tokenize supplying shared prompt ids). Iteration 3 — the adapter is applied: device upload (attach_lora), the two factor products as CUDA kernels, and injection into every decode-window, batch-window and prompt-chunk path of the dense stack, plus the parity harness scaffold. Compiles and runs need Ash's 5090 (no local CUDA toolchain); the parity run gates iteration 4.**
+Status: **iteration 12 (multi-adapter: several adapters resident on the card at once, each under a name - `--lora`'s is `default` - with `LORALOAD <name> <path> [scale]`, `LORAUSE <name>|off`, `LORAUNLOAD <name>` and `LORALIST` on the serve protocol; switching is a pointer flip, nothing re-uploads, `LORAUSE off` is the fused base path; each rank-96 slot costs ~0.9 GiB plus the one shared scratch, and runtime-loaded adapters sit outside the load-time memory plan, so leave headroom; the qwen35 model adapter keeps its adapters in an `std::map` - address-stable nodes, so `Options::lora`'s pointer survives swaps - and keeps its own copy of the pack's geometry for runtime loads, `Loaded::geo_` being unset off the multi-card path; `dense::set_lora_ptr` re-points the model's stored `Options::lora` for loader TUs that see `Model` only forward-declared). Iteration 11 (hot-swap: `LoraAdapter` gained `reset()` and moves, `load()` now always starts empty, `dense::detach_lora` frees the adapter's device copies and scratch - and out of the model's `owned` list, so no double free at destruction - and the model adapter's new `swap_lora` virtual validates the new file host-side before the running adapter is touched, so a failed swap keeps it; the serve protocol takes `LORASWAP <path> [scale]` between requests and batch windows, `LORASWAP off` unloads and frees the VRAM, and replies `LORASWAP ok` / `LORASWAP off` or `ERR <why>`; lora_test check 16 covers reload/move/unload, the host gate is 16/16 and warning-free). Iteration 10the control channel for iteration 9's runtime scale: `basalt serve` takes `LORASCALE <s>` between requests and batch windows - refused while slots decode, like VRAM/PROBE - re-arms the loaded adapter through the model adapter's new `set_lora_scale` virtual (qwen35's override calls `set_user_scale` + `sync_lora_scale`), and replies `LORASCALE <s>` or `ERR <why>`; `LORASCALE 0` is the adapter off. The other models' default refuses with "no LoRA adapter"). Iteration 9runtime scale: `LoraAdapter::set_user_scale` re-arms (alpha / rank) x user_scale without reloading the file - a negative value refused, 0 switching the adapter off - and `sync_lora_scale` re-reads it into every device copy, the scale being a kernel argument rather than device data; forward's `lora_layer` treats a zero scale as no adapter at all, so the fused epilogues come back and no delta launches happen. lora_test gains checks 13-15; the host-only CPU gate passes 15/15 and forward.cpp/model.cpp syntax-check against the CUDA stub. No control channel calls it yet - the serve-time endpoint is the remaining half). Iteration 8lora_test gains checks 9-12 - multi-row apply, F32 factors, rank-mismatch refusal, ffn_down/attn_output shapes - and the CPU gate now builds and runs host-only with plain g++, no CUDA toolchain; command in the iterations list). Iteration 7 (the gold anchor: tools/lora/gold_peft.py dumps the HF+PEFT BF16 runs in the BSLOGIT1 format, and parity.py --mode compare diffs any two engines' dump pairs offline - verified end to end on synthetic dumps of both containers). Iteration 6 (5090 runbook in this file + BASALT_LORA_STATS launch/row/FLOP counters in the dense forward, so the first real run measures the cost estimate). Iteration 5 (per-position logit deltas: `--diag-logits` gained a self-describing header and parity.py a `logits` mode that diffs (adapted − base) log-probs per position against llama-perplexity's `--kl-divergence-base` dumps; flag spellings verified against the pinned llama.cpp tree; the build and parity run still wait on a CUDA box). Iteration 4 (planner accounting; parity.py drives the real `basalt generate --model --tokens ids --max-new` CLI and reads its `T <id>` lines, with llama-tokenize supplying shared prompt ids). Iteration 3 — the adapter is applied: device upload (attach_lora), the two factor products as CUDA kernels, and injection into every decode-window, batch-window and prompt-chunk path of the dense stack, plus the parity harness scaffold. Compiles and runs need Ash's 5090 (no local CUDA toolchain); the parity run gates iteration 4.**
 
 Upstream asks for this in jesdga95/basalt#418 (open since 2026-11-18, no maintainer reply):
 `--lora adapter.gguf --lora-scale 0.8`, multiple adapters, swap without reloading the base.
@@ -132,7 +132,7 @@ S < 0 is refused and the previous scale stands. The control channel is the serve
 `LORASCALE <s>` command (iteration 10): between requests and batch windows it re-arms the loaded
 adapter through the model adapter's `set_lora_scale` and replies `LORASCALE <s>` (or `ERR <why>` -
 not while slots decode, no adapter loaded, or a bad number). `LORASCALE 0` is the A/B switch against
-the base model. Still open from the #418 list: multi-adapter. Hot-swap landed in iteration 11:
+the base model; it re-arms the active slot (multi-adapter, iteration 12). Hot-swap landed in iteration 11:
 `LORASWAP <path> [scale]` validates the new file host-side first - a bad file keeps the running
 adapter - then frees the old device copies and scratch (detach_lora, which also drops them from the
 model's owned list so destruction never double-frees), moves the validated adapter in and uploads it.
@@ -141,6 +141,30 @@ adapter can differ in rank (the scratch is rebuilt); what the planner reserved a
 revisited, so a much larger adapter's device allocation can fail - the error says so and the run is
 left without an adapter. Multi-card stays refused: the second card would need its own copy swapped
 too.
+
+### Multi-adapter (iteration 12)
+
+More than one adapter can be resident at once, each under a name, and forward switches between them
+instantly - the factors are already on the card, so a switch is a pointer flip, not an upload.
+`--lora`'s adapter is the slot named `default`; the model adapter keeps the set in an `std::map`
+(address-stable nodes, so the `Options::lora` pointer and the dense slots never dangle across a
+swap) and a `geo_own_` copy of the pack's geometry, so runtime loads re-validate long after
+plan_load's locals are gone (`Loaded::geo_` only points at one on the multi-card path).
+
+- `LORALOAD <name> <path> [scale]` uploads another adapter under `name` (scale defaults to 1.0,
+  meaning the adapter's own alpha/rank ratio, as --lora-scale). A name already on the card and a
+  bad file are both refused, the resident set untouched; the first slot loaded becomes active.
+- `LORAUSE <name>|off` picks the adapter forward applies. `off` runs the base model: the fused
+  paths come back, the copies stay resident. Replies `LORAUSE <name>` / `LORAUSE off`.
+- `LORAUNLOAD <name>` frees a slot's device copies; unloading the active one drops back to the
+  base model.
+- `LORALIST` reports the resident slots, one `name rank r scale s` each, the active one marked:
+  replies `LORAS ...` or `LORAS none`.
+
+Each resident rank-96 adapter costs about 0.9 GiB on the card plus the one shared scratch buffer
+(sized for the widest rank seen). All four commands are refused while batch slots are decoding,
+with `ERR` and the reason. Planner caveat: `--lora`'s adapter is counted in the memory plan;
+adapters loaded at runtime with `LORALOAD` are not, so leave headroom for them.
 
 ### Drafters, vision, multi-card
 
@@ -154,9 +178,9 @@ too.
 
 ### Out of scope for v1
 
-Multiple simultaneous adapters, per-request adapter selection, and a serve-time
-`POST /lora-adapters`-style API (all asked for in #418) — the loader and allocation layout are
-chosen so these are additive later. Hot-swap of one adapter is the v2 candidate.
+Per-request adapter selection (a batch whose slots run different adapters), and a serve-time
+`POST /lora-adapters`-style HTTP API (both asked for in #418) — the named-slot layout (iteration 12)
+is chosen so these are additive later.
 
 ## Parity and tests
 
@@ -255,7 +279,9 @@ the engine command that died.
    Iteration 9 lands the model-side half of scale-at-runtime (`set_user_scale` + `sync_lora_scale`,
    scale 0 switching the adapter off in forward) and iteration 10 its control channel (the serve
    protocol's `LORASCALE <s>` command). Iteration 11 lands hot-swap (`LORASWAP <path> [scale]` /
-   `LORASWAP off`, detach_lora freeing the device copies). Dual-card and multi-adapter stay open.
+   `LORASWAP off`, detach_lora freeing the device copies). Iteration 12 lands multi-adapter:
+   named resident slots with instant switching (`LORALOAD` / `LORAUSE` / `LORAUNLOAD` / `LORALIST`).
+   Dual-card stays open; per-request selection is the remaining piece of #418.
 
 ## References
 

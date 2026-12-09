@@ -314,13 +314,19 @@ bool attach_drafter(Model& m, std::string& err) {
     return true;
 }
 
-bool attach_lora(Model& m, std::string& err) {
-    const LoraAdapter* ad = m.o.lora;
-    if (!ad) return true;
-    m.lora_w.assign((size_t) m.g.n_layers, {});
+bool attach_lora(Model& m, const LoraAdapter& ad, const std::string& name, std::string& err) {
+    for (const LoraSlot& s : m.lora_slots)
+        if (s.name == name) {
+            err = m.o.arch + ": an adapter named '" + name + "' is on the card already";
+            return false;
+        }
+    LoraSlot slot;
+    slot.name = name;
+    slot.rank = ad.rank();
+    slot.layers.assign((size_t) m.g.n_layers, {});
     uint64_t bytes = 0;
     size_t npairs = 0;
-    for (const LoraPair& p : ad->pairs()) {
+    for (const LoraPair& p : ad.pairs()) {
         if (!p.a) continue;
         if (p.layer < m.lb || p.layer >= m.le) continue;   // another card's layer (v1 refuses --lora multi-card)
         if (p.type != 1) {   // ggml F16; an F32 adapter converts offline for now
@@ -330,61 +336,94 @@ bool attach_lora(Model& m, std::string& err) {
         LoraDev d;
         d.in = p.in;
         d.out = p.out;
-        d.r = ad->rank();
-        d.scale = ad->scale();
+        d.r = ad.rank();
+        d.scale = ad.scale();
         const size_t ab = (size_t) p.in * (size_t) d.r * 2, bb = (size_t) d.r * (size_t) p.out * 2;
         void *da = nullptr, *db = nullptr;
         if (cudaMalloc(&da, ab) != cudaSuccess || cudaMalloc(&db, bb) != cudaSuccess ||
             cudaMemcpy(da, p.a, ab, cudaMemcpyHostToDevice) != cudaSuccess ||
             cudaMemcpy(db, p.b, bb, cudaMemcpyHostToDevice) != cudaSuccess) {
             cudaGetLastError();
-            err = m.o.arch + ": no device memory for the LoRA adapter (" +
-                  std::to_string((unsigned long long) (ad->bytes() >> 20)) + " MiB)";
+            err = m.o.arch + ": no device memory for the LoRA adapter '" + name + "' (" +
+                  std::to_string((unsigned long long) (ad.bytes() >> 20)) + " MiB)";
             return false;
         }
         d.a = (const uint16_t*) da;
         d.b = (const uint16_t*) db;
         m.owned.push_back(da);
         m.owned.push_back(db);
-        m.lora_w[(size_t) p.layer][(int) p.target] = d;
+        slot.layers[(size_t) p.layer][(int) p.target] = d;
         bytes += ab + bb;
         ++npairs;
     }
     // the products' scratch: one rank-wide buffer and, for the targets that add into the BF16 residual (attention
-    // out, FFN down), one fp32 row set the delta is built in; window rows and chunk rows in one allocation
-    const size_t H = (size_t) m.g.n_embd, R = (size_t) ad->rank();
-    float* sc = nullptr;
-    const size_t floats = ((size_t) kBatch + (size_t) kChunk) * (H + R);
-    if (cudaMalloc(&sc, floats * sizeof(float)) != cudaSuccess) {
-        cudaGetLastError();
-        err = m.o.arch + ": no device memory for the LoRA scratch";
-        return false;
+    // out, FFN down), one fp32 row set the delta is built in; window rows and chunk rows in one allocation,
+    // carved for the resident slots' widest rank and regrown when a wider one lands
+    if (ad.rank() > m.lora_scratch_rank) {
+        if (m.ws.lora_delta) {   // a narrower adapter's scratch leaves; out of `owned` with it (no double free)
+            cudaFree(m.ws.lora_delta);
+            std::vector<void*> keep;
+            keep.reserve(m.owned.size());
+            for (void* q : m.owned)
+                if (q != (void*) m.ws.lora_delta) keep.push_back(q);
+            m.owned.swap(keep);
+        }
+        const size_t H = (size_t) m.g.n_embd, R = (size_t) ad.rank();
+        float* sc = nullptr;
+        const size_t floats = ((size_t) kBatch + (size_t) kChunk) * (H + R);
+        if (cudaMalloc(&sc, floats * sizeof(float)) != cudaSuccess) {
+            cudaGetLastError();
+            err = m.o.arch + ": no device memory for the LoRA scratch";
+            return false;
+        }
+        m.owned.push_back(sc);
+        m.ws.lora_delta = sc;
+        m.ws.lora_r = sc + (size_t) kBatch * H;
+        m.cs.lora_delta = sc + (size_t) kBatch * (H + R);
+        m.cs.lora_r = m.cs.lora_delta + (size_t) kChunk * H;
+        m.lora_scratch_rank = ad.rank();
     }
-    m.owned.push_back(sc);
-    m.ws.lora_delta = sc;
-    m.ws.lora_r = sc + (size_t) kBatch * H;
-    m.cs.lora_delta = sc + (size_t) kBatch * (H + R);
-    m.cs.lora_r = m.cs.lora_delta + (size_t) kChunk * H;
-    basalt::log::info("basalt dense", "lora: %zu projections, rank %d, scale %.4g, %.2f MiB on the card", npairs, ad->rank(),
-                      (double) ad->scale(), (double) bytes / 1048576.0);
+    m.lora_slots.push_back(std::move(slot));
+    if (m.lora_active < 0) m.lora_active = (int) m.lora_slots.size() - 1;
+    basalt::log::info("basalt dense", "lora: '%s' %zu projections, rank %d, scale %.4g, %.2f MiB on the card", name.c_str(),
+                      npairs, ad.rank(), (double) ad.scale(), (double) bytes / 1048576.0);
     return true;
 }
 
-void sync_lora_scale(Model& m) {
-    const LoraAdapter* ad = m.o.lora;
-    if (!ad || m.lora_w.empty()) return;
-    const float s = ad->scale();
-    for (auto& layer : m.lora_w)
+void sync_lora_scale(Model& m, const LoraAdapter& ad) {
+    if (m.lora_active < 0) return;
+    const float s = ad.scale();
+    for (auto& layer : m.lora_slots[(size_t) m.lora_active].layers)
         for (LoraDev& d : layer)
             if (d.a) d.scale = s;
 }
 
-void detach_lora(Model& m) {
-    if (m.lora_w.empty() && !m.ws.lora_delta) return;
-    // the adapter's device copies and scratch leave, and out of `owned` with them: ~Model frees what owned holds,
-    // so a freed pointer left there would be a double free
+void set_lora_ptr(Model& m, const LoraAdapter* ad) {
+    m.o.lora = ad;
+}
+
+bool use_lora(Model& m, const std::string& name) {
+    if (name.empty()) {
+        m.lora_active = -1;
+        return true;
+    }
+    for (size_t i = 0; i < m.lora_slots.size(); ++i)
+        if (m.lora_slots[i].name == name) {
+            m.lora_active = (int) i;
+            return true;
+        }
+    return false;
+}
+
+void detach_lora(Model& m, const std::string& name) {
+    // the named adapter's device copies leave, and out of `owned` with them: ~Model frees what owned holds, so a
+    // freed pointer left there would be a double free
     std::vector<void*> gone;
-    for (auto& layer : m.lora_w)
+    int at = -1;
+    for (size_t i = 0; i < m.lora_slots.size(); ++i)
+        if (m.lora_slots[i].name == name) at = (int) i;
+    if (at < 0) return;
+    for (auto& layer : m.lora_slots[(size_t) at].layers)
         for (LoraDev& d : layer)
             if (d.a) {
                 cudaFree((void*) d.a);
@@ -392,12 +431,15 @@ void detach_lora(Model& m) {
                 gone.push_back((void*) d.a);
                 gone.push_back((void*) d.b);
             }
-    m.lora_w.clear();
-    if (m.ws.lora_delta) {   // the products' scratch: one allocation the window and chunk rows share
+    m.lora_slots.erase(m.lora_slots.begin() + at);
+    if (m.lora_active == at) m.lora_active = -1;
+    else if (m.lora_active > at) --m.lora_active;
+    if (m.lora_slots.empty() && m.ws.lora_delta) {   // the scratch outlives slots; the last one out frees it
         cudaFree(m.ws.lora_delta);
         gone.push_back(m.ws.lora_delta);
         m.ws.lora_delta = m.ws.lora_r = nullptr;
         m.cs.lora_delta = m.cs.lora_r = nullptr;
+        m.lora_scratch_rank = 0;
     }
     std::vector<void*> keep;
     keep.reserve(m.owned.size());

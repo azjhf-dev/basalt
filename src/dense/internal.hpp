@@ -45,6 +45,13 @@ struct LoraDev {
     float scale = 0.0f;
 };
 
+/// One resident adapter's device copies (docs/lora.md's multi-adapter): per layer and target its factors.
+struct LoraSlot {
+    std::string name;
+    std::vector<std::array<LoraDev, kLoraTargets>> layers;
+    int rank = 0;
+};
+
 /// Device buffers carved from one allocation.
 class Arena {
 public:
@@ -156,7 +163,11 @@ public:
     cudaEvent_t stage_free = nullptr, stage_ready = nullptr;
     std::unique_ptr<prefill::mmq::Context> mmq;
     int lb = 0, le = 0;                          // the layers this card runs: [lb, le)
-    std::vector<std::array<LoraDev, kLoraTargets>> lora_w;   // attach_lora's device copies, per layer and target ({}: no adapter)
+    // attach_lora's device copies, one slot per resident adapter (docs/lora.md's multi-adapter): per layer and
+    // target its factors on the card.  forward applies the active slot; the rest only sit on the card.
+    std::vector<LoraSlot> lora_slots;
+    int lora_active = -1;                        // the slot forward applies (-1: none)
+    int lora_scratch_rank = 0;                   // the rank the products' scratch is carved for (the slots' widest)
     int n_gdn = 0, n_attn = 0;                   // the GDN and attention layers among them
     std::vector<int> gdn_index, attn_index;      // per layer: its index among the card's GDN or attention layers (-1)
     // the batch windows' graphs, one per composition (model/batch_driver.hpp captures them on one card; a layer split's

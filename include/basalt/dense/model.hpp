@@ -152,19 +152,26 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
 /// Once the weights have landed (make_model takes them still to be read): the forms decode windows read made from them
 /// (the block drafter's planes and copies).
 bool attach_drafter(Model& m, std::string& err);
-/// The run's LoRA adapter (Options::lora, dense/lora.hpp) uploaded to the card: per layer and target its factors'
-/// device copies and the products' scratch (forward.cpp's lora_add / lora_residual).  Called after make_model, on
-/// the model's card.  True with no adapter.
-bool attach_lora(Model& m, std::string& err);
-/// Re-reads the adapter's scale (LoraAdapter::set_user_scale, dense/lora.hpp) into every device copy, so a scale
-/// change lands without re-uploading the factors: the scale is a kernel argument, never device data.  A scale of
-/// 0 is the adapter switched off at runtime: forward.cpp's lora_layer returns none and the fused paths come back.
-/// No-op with no adapter.
-void sync_lora_scale(Model& m);
-/// The adapter's device copies and the products' scratch freed (hot-swap, docs/lora.md): forward behaves as if no
-/// adapter were attached (m.lora_w empties, so lora_layer returns none) and the VRAM is the run's again.  Safe to
-/// call with no adapter.  attach_lora with a freshly loaded adapter is the swap's other half.
-void detach_lora(Model& m);
+/// One named adapter (dense/lora.hpp) uploaded to the card: a slot of its factors' device copies plus, the first
+/// time or when it is the widest rank so far, the products' scratch (forward.cpp's lora_add / lora_residual).
+/// Called after make_model, on the model's card.  Several slots may be resident (docs/lora.md's multi-adapter);
+/// the first attach turns the slot active, use_lora switches.  Refuses a name already on the card.
+bool attach_lora(Model& m, const LoraAdapter& ad, const std::string& name, std::string& err);
+/// Re-reads the adapter's scale (LoraAdapter::set_user_scale, dense/lora.hpp) into the active slot's device
+/// copies, so a scale change lands without re-uploading the factors: the scale is a kernel argument, never
+/// device data.  A scale of 0 is the adapter switched off at runtime: forward.cpp's lora_layer returns none and
+/// the fused paths come back.  No-op with no active slot.
+void sync_lora_scale(Model& m, const LoraAdapter& ad);
+/// The active slot switched by name ("": none, forward takes the fused paths and no delta launches).  False
+/// when no slot carries the name.
+bool use_lora(Model& m, const std::string& name);
+/// The named adapter's device copies freed (hot-swap, multi-adapter): its slot leaves, the active index moves
+/// with it, and the scratch goes once the last slot is out.  Safe to call with a name that is not resident.
+void detach_lora(Model& m, const std::string& name);
+/// Re-points the model's stored Options::lora (the copy make_model kept) at a resident slot's adapter, or null
+/// after its unload, so a re-planned load sees the live set.  A loader TU that sees Model only forward-declared
+/// (the qwen35 adapter) uses this instead of touching Options directly.
+void set_lora_ptr(Model& m, const LoraAdapter* ad);
 std::unique_ptr<model::ModelSession> make_session(Model& m, std::string& err);
 /// Layers a prompt split's card may hold (the last ones): the most its share's cut puts there.
 constexpr int kPromptSplitLayers = 20;

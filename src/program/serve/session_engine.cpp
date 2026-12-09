@@ -232,6 +232,12 @@ public:
     bool swap_lora(const std::string& path, float user_scale, std::string& e) override {
         return model_.swap_lora(path, user_scale, e);
     }
+    bool load_lora(const std::string& name, const std::string& path, float user_scale, std::string& e) override {
+        return model_.load_lora(name, path, user_scale, e);
+    }
+    bool use_lora(const std::string& name, std::string& e) override { return model_.use_lora(name, e); }
+    bool unload_lora(const std::string& name, std::string& e) override { return model_.unload_lora(name, e); }
+    std::string list_lora() const override { return model_.list_lora(); }
     // a model with an elastic KV: its ceiling as an INFO line whenever it moves (the server reports it in /v1/status)
     int64_t kv_ceiling_sent_ = -1;
     void kv_ceiling_note() override {

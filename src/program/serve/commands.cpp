@@ -179,6 +179,84 @@ Flow Runtime::dispatch() {
         }
         return Flow::next;
     }
+    // LORALOAD <name> <path> [scale], between requests and windows: another adapter resident beside the active
+    // one (docs/lora.md's multi-adapter).  Replies LORALOAD ok.
+    if (line.rfind("LORALOAD ", 0) == 0) {
+        std::string lerr;
+        if (batch_on()) {
+            lerr = "LORALOAD: not while batch slots are decoding";
+        } else {
+            const std::string rest = line.substr(9);
+            const size_t sp = rest.find(' ');
+            const std::string name = rest.substr(0, sp);
+            const std::string tail = sp == std::string::npos ? "" : rest.substr(sp + 1);
+            const size_t sp2 = tail.find(' ');
+            const std::string path = tail.substr(0, sp2);
+            float s = 1.0f;
+            if (path.empty()) {
+                lerr = "LORALOAD <name> <path> [scale]";
+            } else if (sp2 != std::string::npos) {
+                const std::string stok = tail.substr(sp2 + 1);
+                char* e = nullptr;
+                const double v = std::strtod(stok.c_str(), &e);
+                if (e == stok.c_str() || *e != '\0' || v < 0.0)
+                    lerr = "LORALOAD <name> <path> [scale]: the scale is a number, 0 or more (paths take no spaces)";
+                else
+                    s = (float) v;
+            }
+            if (lerr.empty() && load_lora(name, path, s, lerr)) {
+                std::printf("LORALOAD ok\n");
+                std::fflush(stdout);
+            }
+        }
+        if (!lerr.empty()) {
+            std::printf("ERR %s\n", lerr.c_str());
+            std::fflush(stdout);
+        }
+        return Flow::next;
+    }
+    // LORAUSE <name>|off: the adapter forward applies, switched between the resident ones (off: none, the fused
+    // paths back).  Replies LORAUSE <name> / LORAUSE off.
+    if (line.rfind("LORAUSE ", 0) == 0) {
+        std::string uerr;
+        if (batch_on()) {
+            uerr = "LORAUSE: not while batch slots are decoding";
+        } else {
+            std::string name = line.substr(8);
+            if (name == "off") name.clear();
+            if (use_lora(name, uerr)) {
+                std::printf("LORAUSE %s\n", name.empty() ? "off" : name.c_str());
+                std::fflush(stdout);
+            }
+        }
+        if (!uerr.empty()) {
+            std::printf("ERR %s\n", uerr.c_str());
+            std::fflush(stdout);
+        }
+        return Flow::next;
+    }
+    // LORAUNLOAD <name>: a resident adapter's device copies freed.  Replies LORAUNLOAD ok.
+    if (line.rfind("LORAUNLOAD ", 0) == 0) {
+        std::string uerr;
+        if (batch_on()) {
+            uerr = "LORAUNLOAD: not while batch slots are decoding";
+        } else if (unload_lora(line.substr(11), uerr)) {
+            std::printf("LORAUNLOAD ok\n");
+            std::fflush(stdout);
+        }
+        if (!uerr.empty()) {
+            std::printf("ERR %s\n", uerr.c_str());
+            std::fflush(stdout);
+        }
+        return Flow::next;
+    }
+    // LORALIST: the resident adapters, one "name rank r scale s" each, the active one marked.  Replies LORAS.
+    if (line == "LORALIST") {
+        const std::string all = list_lora();
+        std::printf("LORAS %s\n", all.empty() ? "none" : all.c_str());
+        std::fflush(stdout);
+        return Flow::next;
+    }
     // SLEEP / WAKE, between requests: the expert cache gives its VRAM back down to its smallest size (every
     // expert keeps a RAM copy and the slot it held is remembered), so the process can be suspended with little
     // VRAM left to save; WAKE maps the cache again and puts each expert back in its slot.  Reply: a VRAM line.

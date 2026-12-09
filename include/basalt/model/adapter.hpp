@@ -327,6 +327,24 @@ public:
         err = "this model carries no LoRA adapter";
         return false;
     }
+    /// Another LoRA adapter resident beside the loaded ones (docs/lora.md's multi-adapter), `name` its handle for
+    /// LORAUSE/LORAUNLOAD.  False with the reason (a bad file, a taken name, no device memory).
+    virtual bool load_lora(const std::string&, const std::string&, float, std::string& err) {
+        err = "this model carries no LoRA adapter";
+        return false;
+    }
+    /// The adapter forward applies, switched between the resident ones ("": none).  False with the reason.
+    virtual bool use_lora(const std::string&, std::string& err) {
+        err = "this model carries no LoRA adapter";
+        return false;
+    }
+    /// A resident adapter's device copies freed.  False with the reason.
+    virtual bool unload_lora(const std::string&, std::string& err) {
+        err = "this model carries no LoRA adapter";
+        return false;
+    }
+    /// The resident adapters, one "name rank r scale s" each, the active one marked; empty when none.
+    virtual std::string list_lora() const { return {}; }
 };
 
 /// A started model and its sessions.
