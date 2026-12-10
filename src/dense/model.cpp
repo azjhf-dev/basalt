@@ -385,6 +385,7 @@ bool attach_lora(Model& m, const LoraAdapter& ad, const std::string& name, std::
     }
     m.lora_slots.push_back(std::move(slot));
     if (m.lora_active < 0) m.lora_active = (int) m.lora_slots.size() - 1;
+    ++m.lora_epoch;   // the captured window/batch graphs baked the pre-attach adapter state in; they re-capture
     basalt::log::info("basalt dense", "lora: '%s' %zu projections, rank %d, scale %.4g, %.2f MiB on the card", name.c_str(),
                       npairs, ad.rank(), (double) ad.scale(), (double) bytes / 1048576.0);
     return true;
@@ -392,6 +393,7 @@ bool attach_lora(Model& m, const LoraAdapter& ad, const std::string& name, std::
 
 void sync_lora_scale(Model& m, const LoraAdapter& ad) {
     if (m.lora_active < 0) return;
+    ++m.lora_epoch;   // the scale rode into the captured graphs as a kernel argument; they re-capture
     const float s = ad.scale();
     for (auto& layer : m.lora_slots[(size_t) m.lora_active].layers)
         for (LoraDev& d : layer)
@@ -404,12 +406,17 @@ void set_lora_ptr(Model& m, const LoraAdapter* ad) {
 
 bool use_lora(Model& m, const std::string& name) {
     if (name.empty()) {
+        if (m.lora_active < 0) return true;
         m.lora_active = -1;
+        ++m.lora_epoch;   // the captured graphs baked the old slot's launches in; they re-capture
         return true;
     }
     for (size_t i = 0; i < m.lora_slots.size(); ++i)
         if (m.lora_slots[i].name == name) {
-            m.lora_active = (int) i;
+            if (m.lora_active != (int) i) {
+                m.lora_active = (int) i;
+                ++m.lora_epoch;
+            }
             return true;
         }
     return false;
@@ -434,6 +441,7 @@ void detach_lora(Model& m, const std::string& name) {
     m.lora_slots.erase(m.lora_slots.begin() + at);
     if (m.lora_active == at) m.lora_active = -1;
     else if (m.lora_active > at) --m.lora_active;
+    ++m.lora_epoch;   // the captured graphs referenced the slot's freed copies; they re-capture
     if (m.lora_slots.empty() && m.ws.lora_delta) {   // the scratch outlives slots; the last one out frees it
         cudaFree(m.ws.lora_delta);
         gone.push_back(m.ws.lora_delta);

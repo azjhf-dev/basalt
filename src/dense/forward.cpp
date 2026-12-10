@@ -807,7 +807,13 @@ bool launch_window(Model& m, SessionState& st, const int32_t* tokens, int T, int
     cudaMemcpyAsync(b.pos, pos3, (size_t) T * 3 * sizeof(int32_t), cudaMemcpyHostToDevice, s);
     // a one-row window writes the other state buffer (st.alt_ready); the graph is the one of the buffer in use
     st.alt_ready = T == 1 && st.gdn_alt != nullptr;
-    cudaGraphExec_t& wg = st.wg[st.gdn != st.gdn_first ? 1 : 0][T];
+    const int wbuf = st.gdn != st.gdn_first ? 1 : 0;
+    cudaGraphExec_t& wg = st.wg[wbuf][T];
+    uint64_t& we = st.wg_epoch[wbuf][T];
+    if (wg && we != m.lora_epoch) {   // captured under another adapter state (Model::lora_epoch): its launches and
+        cudaGraphExecDestroy(wg);     // pointers are stale - re-captured below, never replayed
+        wg = nullptr;
+    }
     if (wg) {
         if (cudaGraphLaunch(wg, s) != cudaSuccess) return cuda_ok("dense window graph", err) && false;
         return cuda_ok("dense window", err);
@@ -829,6 +835,7 @@ bool launch_window(Model& m, SessionState& st, const int32_t* tokens, int T, int
         return cuda_ok("dense window capture", err);
     }
     cudaGraphDestroy(graph);
+    we = m.lora_epoch;   // the adapter state this capture baked in
     if (split && cudaGraphLaunch(wg, s) != cudaSuccess) return cuda_ok("dense window graph", err) && false;
     return cuda_ok("dense window", err);
 }

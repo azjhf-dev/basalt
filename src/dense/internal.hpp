@@ -168,6 +168,12 @@ public:
     std::vector<LoraSlot> lora_slots;
     int lora_active = -1;                        // the slot forward applies (-1: none)
     int lora_scratch_rank = 0;                   // the rank the products' scratch is carved for (the slots' widest)
+    // bumped on every adapter-state change (attach/detach/use/scale).  The captured graphs - the batch windows'
+    // (batch.graphs, keyed by composition) and each session's decode windows' (SessionState::wg) - baked in the
+    // launches and pointers of the adapter state at capture, so a replay after a change would apply the stale
+    // adapter, the old scale, or a freed slot's copies.  The epoch is mixed into the batch key and checked before
+    // a window graph's replay, so the next window of either kind runs direct and is captured afresh.
+    uint64_t lora_epoch = 0;
     int n_gdn = 0, n_attn = 0;                   // the GDN and attention layers among them
     std::vector<int> gdn_index, attn_index;      // per layer: its index among the card's GDN or attention layers (-1)
     // the batch windows' graphs, one per composition (model/batch_driver.hpp captures them on one card; a layer split's
@@ -230,6 +236,7 @@ struct SessionState {
     int32_t* picks = nullptr;                    // device [kWindow]
     int64_t rope_delta = 0;                      // rope position - cell index for the next text token
     cudaGraphExec_t wg[2][kWindow + 1] = {};     // the decode window of T rows, captured once per T and state buffer
+    uint64_t wg_epoch[2][kWindow + 1] = {};      // the Model::lora_epoch each wg entry was captured under (replay checks it)
     // the drafter (null without one): its KV, the last window's normed hidden rows, and the row waiting for the
     // token after it (cell tail_cell, -1 none)
     uint16_t *mtp_kc = nullptr, *mtp_vc = nullptr;

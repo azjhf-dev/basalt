@@ -390,7 +390,10 @@ protected:
         }
     }
 
-    bool batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key&, std::string&) override {
+    bool batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string&) override {
+        // the window's graph is one per composition AND adapter state: a replay would apply the adapter that was
+        // active at capture (its pointers, its scale as a kernel argument), so the epoch joins the key
+        key.push_back(m_.lora_epoch);
         for (int i = 0; i < v.n; ++i) {
             Session& se = *static_cast<Session*>(v.ss[i]);
             if (se.drafter_)
