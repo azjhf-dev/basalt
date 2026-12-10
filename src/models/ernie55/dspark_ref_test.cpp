@@ -45,6 +45,25 @@ double max_rel_diff(const float* got, const float* want, size_t n) {
     return worst;
 }
 
+// local ops the ring-building section needs (the reference keeps its own file-local)
+Vec matvec(const ref::Mat& m, const float* x) {
+    Vec out((size_t) m.rows, 0.f);
+    for (int r = 0; r < m.rows; ++r) {
+        const float* row = m.row(r);
+        double acc = 0.0;
+        for (int c = 0; c < m.cols; ++c) acc += (double) row[c] * x[c];
+        out[(size_t) r] = (float) acc;
+    }
+    return out;
+}
+
+void rmsnorm(Vec& x, const Vec& w, float eps) {
+    double ss = 0.0;
+    for (float v : x) ss += (double) v * v;
+    const float inv = 1.f / (float) std::sqrt(ss / x.size() + eps);
+    for (size_t i = 0; i < x.size(); ++i) x[i] = x[i] * inv * w[i];
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -204,8 +223,64 @@ int main(int argc, char** argv) {
         }
     }
 
-    std::fprintf(stderr, "draft stage vs oracle max rel |diff|: attn %.3g  moe %.3g  fold %.3g  chain %.3g\n",
-                 d_attn, d_moe, d_fold, d_final);
+    // the windowed draft attention: ring latents rebuilt here from the oracle's features (fold -> stage
+    // kv -> weighted rmsnorm -> rope at the position), then block-uniform attention over ring + block
+    double d_win = 0;
+    {
+        int64_t pos0w;
+        int n_ring;
+        b.read(&pos0w, 1);
+        b.read(&n_ring, 1);
+        std::vector<int64_t> rpos((size_t) n_ring);
+        b.read(rpos.data(), (size_t) n_ring);
+        std::vector<float> rfeats((size_t) n_ring * 3 * H);
+        b.read(rfeats.data(), rfeats.size());
+        const int B = p.geo.dspark_block, hd = p.geo.head_dim;
+        std::vector<float> xw((size_t) B * H);
+        b.read(xw.data(), xw.size());
+        std::vector<Vec> xwv(B, Vec(H));
+        for (int t = 0; t < B; ++t)
+            std::copy(xw.begin() + (size_t) t * H, xw.begin() + (size_t) (t + 1) * H, xwv[t].begin());
+        ref::RopeParams rp;
+        rp.rot = p.geo.rope_dim;
+        rp.base = p.geo.comp_rope_base;
+        rp.freq_scale = 1.f / p.geo.yarn_factor;
+        rp.n_ctx_orig = p.geo.yarn_orig_ctx;
+        rp.beta_fast = p.geo.yarn_beta_fast;
+        rp.beta_slow = p.geo.yarn_beta_slow;
+        const int off = hd - p.geo.rope_dim;
+        for (size_t s = 0; s < lw.stages.size(); ++s) {
+            const ref::DstageAttn& a = lw.stages[s].attn;
+            std::vector<float> lat((size_t) p.geo.window * hd, 0.f);
+            std::vector<int64_t> pos((size_t) p.geo.window, -1);
+            for (int r = 0; r < n_ring; ++r) {
+                const Vec feats(rfeats.begin() + (size_t) r * 3 * H, rfeats.begin() + (size_t) (r + 1) * 3 * H);
+                const Vec gf = ref::feature_fold(p.geo, lw.chain, feats);
+                Vec kv = matvec(a.kv, gf.data());
+                rmsnorm(kv, a.kv_norm, p.geo.rms_eps);
+                ref::rope_inplace(kv.data(), off, rpos[(size_t) r], rp);
+                const int slot = (int) (rpos[(size_t) r] % p.geo.window);
+                std::copy(kv.begin(), kv.end(), lat.begin() + (size_t) slot * hd);
+                pos[(size_t) slot] = rpos[(size_t) r];
+            }
+            const ref::DstageRing ring{lat.data(), pos.data(), p.geo.window};
+            const std::vector<Vec> out = ref::dstage_attn_windowed(p.geo, a, xwv, pos0w, ring);
+            std::vector<float> want((size_t) B * H);
+            b.read(want.data(), want.size());
+            std::vector<float> got((size_t) B * H);
+            for (int t = 0; t < B; ++t)
+                std::copy(out[t].begin(), out[t].end(), got.begin() + (size_t) t * H);
+            const double dw = max_rel_diff(got.data(), want.data(), got.size());
+            if (dw > d_win) d_win = dw;
+            check(dw < 1e-4,
+                  "windowed attn stage " + std::to_string(s) + " vs oracle, max rel " + std::to_string(dw));
+        }
+    }
+
+    std::fprintf(stderr,
+                 "draft stage vs oracle max rel |diff|: attn %.3g  moe %.3g  fold %.3g  chain %.3g  "
+                 "windowed %.3g\n",
+                 d_attn, d_moe, d_fold, d_final, d_win);
     if (failures) {
         std::fprintf(stderr, "ernie55 dspark ref: %d check(s) failed\n", failures);
         return 1;

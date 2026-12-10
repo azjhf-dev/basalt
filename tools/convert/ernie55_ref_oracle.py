@@ -405,9 +405,12 @@ class Dspark:
         return out
 
 
-def dstage_attn(g, ds, x, pos0=0, stage=0, causal=True):
-    """One draft stage's compressor-free HCA block (mirrors ref::dstage_attn/_block). causal=False is the
-    grounded draft semantics: block-uniform, every query attends to every block key."""
+def dstage_attn(g, ds, x, pos0=0, stage=0, causal=True, ring_lat=None, ring_pos=None):
+    """One draft stage's compressor-free HCA block (mirrors ref::dstage_attn/_block/_windowed).
+    causal=False is the grounded draft semantics: block-uniform, every query attends to every block key.
+    With ring_lat/ring_pos (the [slots][hd] latent ring and per-slot positions, -1 = empty), every query
+    additionally sees every LIVE ring entry (ref::dstage_attn_windowed); no window cut, the ring's
+    capacity enforces recency."""
     nh, hd, H = g["nh"], g["hd"], g["H"]
     ql, eps, win = g["q_lora"], g["eps"], g["window"]
     og, ol, rot = g["o_groups"], g["o_lora"], g["rot"]
@@ -435,6 +438,10 @@ def dstage_attn(g, ds, x, pos0=0, stage=0, causal=True):
     for t in range(T):
         j0 = max(0, t - win + 1) if causal else 0
         keys = kv[j0:t + 1] if causal else kv
+        if ring_lat is not None and not causal:
+            live = ring_lat[np.asarray(ring_pos) >= 0]
+            if len(live):
+                keys = np.vstack([live, keys])
         s = (q[t] @ keys.T) * scale
         p = np.stack([softmax_sink(s[h], sinks[h]) for h in range(nh)])
         heads = p @ keys
@@ -626,6 +633,25 @@ def main(pack_path: str, out_path: str):
     anchor2 = 5
     dhidden, dlogits = dstage_loop(g, ds, pk, anchor2)
     dfinal, dconf, ddrafted = dstage_chain(g, ds, dhidden, dlogits, anchor2)
+    # the windowed draft attention: ring latents built through the inject path (fold -> stage kv ->
+    # weighted norm -> rope at the position), then block-uniform attention over live entries + the block
+    pos0w, rpos = 100, np.array([88, 90, 93, 95, 97, 98, 99], dtype=np.int64)
+    inv_d = yarn_inv_freq(g["rot"], g["comp_base"], 1 / g["yarn_factor"], g["yarn_ctx"], g["beta_fast"], g["beta_slow"])
+    rfeats = rng.standard_normal((len(rpos), 3 * g["H"]))
+    xw = rng.standard_normal((g["block"], g["H"]))
+    win_outs = []
+    for s_ in range(3):
+        m_ = f"model.mtp.{s_}."
+        kvw_, kvn_ = ds.fp8(m_ + "self_attn.linear_kv_proj.weight"), ds.bf16(m_ + "self_attn.kv_layernorm.weight")
+        lat = np.zeros((g["window"], g["hd"]))
+        pos_arr = np.full(g["window"], -1, dtype=np.int64)
+        for p_, f_ in zip(rpos, rfeats):
+            kv_ = rmsnorm(kvw_ @ feature_fold(g, ds, f_), kvn_, g["eps"])
+            rope(kv_[None, :], g["hd"] - g["rot"], int(p_), inv_d)
+            lat[int(p_) % g["window"]] = kv_
+            pos_arr[int(p_) % g["window"]] = p_
+        win_outs.append(dstage_attn(g, ds, xw, pos0=pos0w, stage=s_, causal=False,
+                                    ring_lat=lat, ring_pos=pos_arr))
     with open(out_path, "wb") as f:
         f.write(struct.pack("<i", Th))
         f.write(xh.astype("<f4").tobytes())
@@ -670,9 +696,16 @@ def main(pack_path: str, out_path: str):
         f.write(dfinal.astype("<f4").tobytes())
         f.write(dconf.astype("<f4").tobytes())
         f.write(ddrafted.astype("<i4").tobytes())
+        f.write(struct.pack("<q", pos0w))
+        f.write(struct.pack("<i", len(rpos)))
+        f.write(rpos.astype("<i8").tobytes())
+        f.write(rfeats.astype("<f4").tobytes())
+        f.write(xw.astype("<f4").tobytes())
+        for o_ in win_outs:
+            f.write(o_.astype("<f4").tobytes())
     print(f"oracle written: hca {hca.shape}, mla {mla.shape}, idx {idx.shape}, hc {Thc}, moe {moe.shape}, "
           f"multimax {V}, dspark attn {dattn.shape} moe {dmoe.shape} chain {finalL.shape} "
-          f"loop {dlogits.shape} -> {out_path}")
+          f"loop {dlogits.shape} windowed {len(win_outs)}x{win_outs[0].shape} -> {out_path}")
 
 
 if __name__ == "__main__":

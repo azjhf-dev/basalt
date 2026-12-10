@@ -68,14 +68,28 @@ window bookkeeping (slot placement, per-window isolation, forget_from, close/rec
 against an independent re-derivation; `draft` output token-for-token against `dstage_loop` on the tiny
 pack.
 
+**Iteration 18 added the ring's consumer.** `ref::dstage_attn_windowed` (dspark_ref.{hpp,cpp}) is the
+windowed draft attention: every block query attends to every live ring entry plus every block key,
+block-uniform, sink per head; no per-query window cut - the ring's capacity enforces recency the way
+llama's SWA cache eviction does (grounded in PR #33875's mask comment: "block queries see the main-KV
+ring plus every block key"). The anchor is covered twice when its injected latent is in the ring - once
+there (the fold of the target's features), once as block token 0's kv (the embedding path) - which is
+the PR's actual sequencing. Cross-checked against the oracle's windowed section (max rel 8.8e-5 over
+all 3 stages of the tiny pack). `kernels/dstage_attention.{hpp,cu}` is the same math as a CUDA kernel
+(element-parallel over (token, head) for the attention + inverse rope, then VHA, gated o-group rows and
+the o_b matvec as separate element-parallel steps; CPU fallback compiles the identical code), parity-
+tested against the reference at 2.4e-5 and collapsing exactly to the block-only reference on an empty
+ring (`kernel_test_dstage`).
+
 Not here yet:
-- **Ring consumption.** The CPU reference attention is block-only (no prefix), so the host runtime
-  writes and validates the ring but does not attend over it. The CUDA drafter's windowed attention
-  (block-uniform over ring + block, per PR #33875's mask) is the consumer; it lands with the kernels.
+- **The loop over the ring.** `dstage_loop` (iteration 16) still runs block-only; wiring the draft pass
+  to consume the window's rings (the host runtime's `draft` on a window with injected history) is the
+  next iteration.
 - **Verify staging (stage/commit).** deepseek41 stages a candidate verify window's latents on a stream
   and commits the accepted prefix. The host runtime injects synchronously per committed position; the
   staged variant matters only for overlap on device.
-- **CUDA kernels** for any of the above.
+- **The CUDA draft runtime** itself: the kernel above is one stage op; the quantized matvecs, MoE and
+  chain kernels of the loop are future iterations (deepseek41's dspark_kernels.cu is the model).
 
 ## Confidence policy
 

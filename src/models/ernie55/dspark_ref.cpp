@@ -252,7 +252,7 @@ bool load_dstage_moe(const Pack& p, const DsparkStage& st, DstageMoe& w, std::st
 }
 
 std::vector<Vec> dstage_attn_impl(const Geometry& g, const DstageAttn& w, const std::vector<Vec>& x,
-                                  int64_t pos0, bool causal) {
+                                  int64_t pos0, bool causal, const DstageRing* ring = nullptr) {
     const int nh = g.n_head, hd = g.head_dim, og = g.o_groups, ol = g.o_lora, rot = g.rope_dim;
     const int off = hd - rot;
     const float eps = g.rms_eps, scale = 1.f / std::sqrt((float) hd);
@@ -282,18 +282,23 @@ std::vector<Vec> dstage_attn_impl(const Geometry& g, const DstageAttn& w, const 
     }
     std::vector<Vec> out(T, Vec(g.n_embd, 0.f));
     for (int t = 0; t < T; ++t) {
-        // causal: the sliding window up to t. block-uniform (the grounded draft semantics): every block key.
+        // causal: the sliding window up to t. block-uniform (the grounded draft semantics): every live
+        // ring entry plus every block key. No window cut on the ring: its capacity enforces recency.
         const int j0 = causal ? std::max(0, t - g.window + 1) : 0;
         const int j1 = causal ? t : T - 1;
+        std::vector<const float*> keys;
+        if (!causal && ring != nullptr)
+            for (int s = 0; s < ring->slots; ++s)
+                if (ring->pos[s] >= 0) keys.push_back(ring->lat + (size_t) s * hd);
+        for (int j = j0; j <= j1; ++j) keys.push_back(kv[j].data());
         std::vector<Vec> heads(nh, Vec(hd, 0.f));
         for (int h = 0; h < nh; ++h) {
-            Vec scores((size_t) (j1 - j0 + 1));
-            for (int j = j0; j <= j1; ++j)
-                scores[(size_t) (j - j0)] =
-                    dot(q.data() + ((size_t) t * nh + h) * hd, kv[j].data(), hd) * scale;
+            Vec scores(keys.size());
+            for (size_t k = 0; k < keys.size(); ++k)
+                scores[k] = dot(q.data() + ((size_t) t * nh + h) * hd, keys[k], hd) * scale;
             const Vec pr = softmax_with_sink(scores, w.sinks[h]);
-            for (int j = j0; j <= j1; ++j)
-                for (int d = 0; d < hd; ++d) heads[h][d] += pr[(size_t) (j - j0)] * kv[j][d];
+            for (size_t k = 0; k < keys.size(); ++k)
+                for (int d = 0; d < hd; ++d) heads[h][d] += pr[k] * keys[k][d];
             rope_back_inplace(heads[h].data(), off, pos0 + t, rp);
         }
         // VHA postmix: out[h] = sum_g vha[h*nh+g] * heads[g], per dim
@@ -333,6 +338,11 @@ std::vector<Vec> dstage_attn(const Geometry& g, const DstageAttn& w, const std::
 std::vector<Vec> dstage_attn_block(const Geometry& g, const DstageAttn& w, const std::vector<Vec>& x,
                                    int64_t pos0) {
     return dstage_attn_impl(g, w, x, pos0, false);
+}
+
+std::vector<Vec> dstage_attn_windowed(const Geometry& g, const DstageAttn& w, const std::vector<Vec>& x,
+                                      int64_t pos0, const DstageRing& ring) {
+    return dstage_attn_impl(g, w, x, pos0, false, &ring);
 }
 
 Vec dstage_moe(const Pack& p, const Geometry& g, const DsparkStage& st, const DstageMoe& w, const Vec& x,

@@ -63,6 +63,23 @@ std::vector<Vec> dstage_attn(const Geometry& g, const DstageAttn& w, const std::
 std::vector<Vec> dstage_attn_block(const Geometry& g, const DstageAttn& w, const std::vector<Vec>& x,
                                    int64_t pos0);
 
+/// A window's ring of injected latent keys (dspark_runtime's layout): lat[s] is head_dim floats, roped at
+/// pos[s]; pos[s] < 0 marks an empty slot.
+struct DstageRing {
+    const float* lat = nullptr;    // [slots][head_dim]
+    const int64_t* pos = nullptr;  // [slots]
+    int slots = 0;
+};
+
+/// The draft block's attention over the prefix: every block query sees every LIVE ring entry plus every
+/// block key, block-uniform (llama.cpp PR #33875: "block queries see the main-KV ring plus every block
+/// key"). No per-query window cut: the ring's capacity is the window, so eviction enforces recency the
+/// way llama's SWA cache does. The block's first key is the anchor embedding's kv; the anchor's injected
+/// latent, when present in the ring, is a separate entry (the fold of the target's features), and both
+/// are visible - the grounded double coverage.
+std::vector<Vec> dstage_attn_windowed(const Geometry& g, const DstageAttn& w, const std::vector<Vec>& x,
+                                      int64_t pos0, const DstageRing& ring);
+
 /// One token through a draft stage's latent MoE + shared expert; experts decoded from the stage's raw
 /// MXFP4 slices. Same formula as moe_forward.
 Vec dstage_moe(const Pack& p, const Geometry& g, const DsparkStage& st, const DstageMoe& w, const Vec& x,
