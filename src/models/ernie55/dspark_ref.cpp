@@ -471,7 +471,7 @@ bool load_dloop_heads(const Pack& p, const Dspark& d, DloopWeights& w, std::stri
 
 DloopResult dstage_loop(const Pack& p, const Geometry& g, const Dspark& d, const DloopWeights& w,
                         const Mat& tok_embd, const Mat& lm_head, int32_t anchor, int64_t pos0,
-                        std::string& err) {
+                        std::string& err, const DstageRing* rings) {
     const int B = g.dspark_block, H = g.n_embd, hc = g.hc_mult, V = g.n_vocab;
     DloopResult r;
     // block input: [anchor, noise x (B-1)] through the target embeddings, repeated to the hc streams
@@ -494,7 +494,8 @@ DloopResult dstage_loop(const Pack& p, const Geometry& g, const Dspark& d, const
             x[t] = hc_combine_pre(streams[t], m[t].pre);
             rmsnorm_inplace(x[t], &sb.attn_norm, g.rms_eps);
         }
-        y = dstage_attn_block(g, sb.attn, x, pos0);
+        y = rings != nullptr ? dstage_attn_windowed(g, sb.attn, x, pos0, rings[s])
+                             : dstage_attn_block(g, sb.attn, x, pos0);
         for (int t = 0; t < B; ++t) streams[t] = hc_post_combine(y[t], streams[t], m[t].post, m[t].comb);
         for (int t = 0; t < B; ++t) {
             m[t] = hc_mixes(g, sb.hc_ffn, streams[t]);

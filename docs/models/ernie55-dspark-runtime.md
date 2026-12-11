@@ -5,7 +5,8 @@ aliases: [ernie55-dspark-runtime-design]
 ---
 # ERNIE 5.5 DSpark: draft/verify runtime design and host bring-up
 
-Iteration 17, 2026-12-09. The drafter's math has been settled and oracle-cross-checked end to end
+Iteration 17, 2026-12-09; updated iteration 19, 2026-12-11 (the loop over the ring lands). The
+drafter's math has been settled and oracle-cross-checked end to end
 (iterations 13-16). This iteration pins how the runtime DRIVES that math in a serving loop: sessions,
 windows, the inject path, and forgetting, as a host-side runtime (`src/models/ernie55/dspark_runtime.*`)
 computed through the CPU reference, mirroring the API of the proven sibling runtime
@@ -29,7 +30,8 @@ lands, the host runtime is the serve-level test harness.
    floats: the mean over its 4 hyper-connection streams of the inputs of layers 41, 42, 43. The drafter
    `inject`s each position.
 2. **Draft.** From the last committed token (the anchor) at position pos0, `draft` runs one block pass
-   (iteration 16's dstage_loop) and returns B=7 candidate tokens with per-position confidences.
+   (iteration 16's dstage_loop, since iteration 19 over the window's rings when history is live) and
+   returns B=7 candidate tokens with per-position confidences.
 3. **Verify.** The target scores the drafted tokens in one pass. The longest accepted prefix commits;
    those positions' features are injected, and the ring entries of the rejected suffix are forgotten
    (`forget_from`). The next draft anchors on the last accepted token.
@@ -81,15 +83,24 @@ the o_b matvec as separate element-parallel steps; CPU fallback compiles the ide
 tested against the reference at 2.4e-5 and collapsing exactly to the block-only reference on an empty
 ring (`kernel_test_dstage`).
 
+**Iteration 19 added the loop over the ring.** `ref::dstage_loop` takes an optional per-stage ring
+array (one `DstageRing` per stage, the window's injected history); when set, each stage's attention
+runs windowed (`dstage_attn_windowed`), and the chain tail is unchanged. The host runtime's window now
+stores its latents flat per stage (the ring's exact layout) and `draft` builds the ring array from the
+window whenever any entry is live - an empty window collapses to the block-only pass exactly. Tested
+three ways (`dspark_runtime_test`, `dspark_ref_test` against the oracle's new windowed-loop section):
+a fresh window's draft is token-for-token the block-only loop; an injected window's draft matches the
+reference loop over the test's own independently injected ring (tokens and confidences); the full
+windowed loop cross-checks the oracle end to end (hidden 1.4e-4, logits 7.4e-4, chain logits 2.8e-3
+under the unit-variance random weights, drafted tokens exact).
+
 Not here yet:
-- **The loop over the ring.** `dstage_loop` (iteration 16) still runs block-only; wiring the draft pass
-  to consume the window's rings (the host runtime's `draft` on a window with injected history) is the
-  next iteration.
 - **Verify staging (stage/commit).** deepseek41 stages a candidate verify window's latents on a stream
   and commits the accepted prefix. The host runtime injects synchronously per committed position; the
   staged variant matters only for overlap on device.
-- **The CUDA draft runtime** itself: the kernel above is one stage op; the quantized matvecs, MoE and
-  chain kernels of the loop are future iterations (deepseek41's dspark_kernels.cu is the model).
+- **The CUDA draft runtime** itself: the iteration-18 kernel is one stage op; the windowed loop's
+  quantized matvecs, MoE and chain kernels of the loop are future iterations (deepseek41's
+  dspark_kernels.cu is the model).
 
 ## Confidence policy
 

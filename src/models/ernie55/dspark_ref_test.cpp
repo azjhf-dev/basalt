@@ -249,10 +249,15 @@ int main(int argc, char** argv) {
         rp.beta_fast = p.geo.yarn_beta_fast;
         rp.beta_slow = p.geo.yarn_beta_slow;
         const int off = hd - p.geo.rope_dim;
+        // per-stage rings, kept for the windowed full-loop cross-check below
+        std::vector<std::vector<float>> lats(lw.stages.size());
+        std::vector<std::vector<int64_t>> poss(lw.stages.size());
         for (size_t s = 0; s < lw.stages.size(); ++s) {
             const ref::DstageAttn& a = lw.stages[s].attn;
-            std::vector<float> lat((size_t) p.geo.window * hd, 0.f);
-            std::vector<int64_t> pos((size_t) p.geo.window, -1);
+            std::vector<float>& lat = lats[s];
+            std::vector<int64_t>& pos = poss[s];
+            lat.assign((size_t) p.geo.window * hd, 0.f);
+            pos.assign((size_t) p.geo.window, -1);
             for (int r = 0; r < n_ring; ++r) {
                 const Vec feats(rfeats.begin() + (size_t) r * 3 * H, rfeats.begin() + (size_t) (r + 1) * 3 * H);
                 const Vec gf = ref::feature_fold(p.geo, lw.chain, feats);
@@ -274,6 +279,50 @@ int main(int argc, char** argv) {
             if (dw > d_win) d_win = dw;
             check(dw < 1e-4,
                   "windowed attn stage " + std::to_string(s) + " vs oracle, max rel " + std::to_string(dw));
+        }
+
+        // the windowed draft block end to end: the loop over the same per-stage rings, then the chain
+        int anchor_w;
+        b.read(&anchor_w, 1);
+        std::vector<float> want_whidden((size_t) B * H), want_wlogits((size_t) B * V),
+            want_wfinal((size_t) B * V), want_wconf((size_t) B);
+        std::vector<int32_t> want_wdrafted((size_t) B - 1);  // the chain draws B-1 tokens
+        b.read(want_whidden.data(), want_whidden.size());
+        b.read(want_wlogits.data(), want_wlogits.size());
+        b.read(want_wfinal.data(), want_wfinal.size());
+        b.read(want_wconf.data(), want_wconf.size());
+        b.read(want_wdrafted.data(), want_wdrafted.size());
+        if (te && oh) {
+            std::vector<ref::DstageRing> rings(lw.stages.size());
+            for (size_t s = 0; s < lw.stages.size(); ++s)
+                rings[s] = ref::DstageRing{lats[s].data(), poss[s].data(), p.geo.window};
+            const ref::DloopResult wloop =
+                ref::dstage_loop(p, p.geo, d, lw, tok_embd, lm_head, anchor_w, pos0w, err, rings.data());
+            check(!wloop.hidden.empty(), "dstage_loop windowed: " + err);
+            if (!wloop.hidden.empty()) {
+                std::vector<float> got_hidden((size_t) B * H);
+                for (int t = 0; t < B; ++t)
+                    std::copy(wloop.hidden[t].begin(), wloop.hidden[t].end(),
+                              got_hidden.begin() + (size_t) t * H);
+                const double d_wh = max_rel_diff(got_hidden.data(), want_whidden.data(), got_hidden.size());
+                check(d_wh < 2e-3, "windowed loop hidden vs oracle, max rel " + std::to_string(d_wh));
+                const double d_wl =
+                    max_rel_diff(wloop.logits.w.data(), want_wlogits.data(), want_wlogits.size());
+                check(d_wl < 2e-3, "windowed loop logits vs oracle, max rel " + std::to_string(d_wl));
+                const double d_wf =
+                    max_rel_diff(wloop.chain.logits.w.data(), want_wfinal.data(), want_wfinal.size());
+                // windowed accumulation is ~8x noisier than the block-only loop under unit-variance
+                // random weights (hidden 1.4e-4 vs 1.7e-5); the bound follows the observation
+                check(d_wf < 5e-3, "windowed loop chain logits vs oracle, max rel " + std::to_string(d_wf));
+                const double d_wc =
+                    max_rel_diff(wloop.chain.conf.data(), want_wconf.data(), want_wconf.size());
+                check(d_wc < 1e-4, "windowed loop confidence vs oracle, max rel " + std::to_string(d_wc));
+                check(wloop.chain.drafted == want_wdrafted,
+                      "windowed loop drafted tokens diverge from the oracle's");
+                std::fprintf(stderr,
+                             "windowed loop vs oracle max rel |diff|: hidden %.3g  logits %.3g  chain %.3g\n",
+                             d_wh, d_wl, d_wf);
+            }
         }
     }
 

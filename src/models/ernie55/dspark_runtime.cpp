@@ -78,15 +78,13 @@ int DsparkRuntime::open_window() {
         if (!windows_[i].open) {
             windows_[i] = Window{};
             windows_[i].lat.assign(loop_.stages.size(),
-                                   std::vector<ref::Vec>((size_t) geo_.window,
-                                                         ref::Vec((size_t) geo_.head_dim, 0.f)));
+                                   std::vector<float>((size_t) geo_.window * geo_.head_dim, 0.f));
             windows_[i].pos.assign((size_t) geo_.window, -1);
             return (int) i;
         }
     if ((int) windows_.size() >= kMaxWindows) return -1;
     Window w;
-    w.lat.assign(loop_.stages.size(),
-                 std::vector<ref::Vec>((size_t) geo_.window, ref::Vec((size_t) geo_.head_dim, 0.f)));
+    w.lat.assign(loop_.stages.size(), std::vector<float>((size_t) geo_.window * geo_.head_dim, 0.f));
     w.pos.assign((size_t) geo_.window, -1);
     windows_.push_back(std::move(w));
     return (int) windows_.size() - 1;
@@ -120,7 +118,7 @@ bool DsparkRuntime::inject(int w, int64_t pos, const float* features, std::strin
         ref::Vec kv = matvec(a.kv, g.data());
         rmsnorm(kv, a.kv_norm, geo_.rms_eps);
         ref::rope_inplace(kv.data(), off, pos, rp);
-        W.lat[s][(size_t) slot] = std::move(kv);
+        std::copy(kv.begin(), kv.end(), W.lat[s].begin() + (size_t) slot * geo_.head_dim);
     }
     W.pos[(size_t) slot] = pos;
     return true;
@@ -131,9 +129,24 @@ bool DsparkRuntime::draft(int w, int64_t anchor, int64_t pos0, DsparkDraft& out,
         err = "dspark draft: bad window";
         return false;
     }
+    // the window's injected history, as the ref's per-stage rings; an empty window is the block-only pass
+    const Window& W = windows_[(size_t) w];
+    bool live = false;
+    for (int64_t pp : W.pos)
+        if (pp >= 0) {
+            live = true;
+            break;
+        }
+    std::vector<ref::DstageRing> rings;
+    if (live) {
+        rings.resize(loop_.stages.size());
+        for (size_t s = 0; s < loop_.stages.size(); ++s)
+            rings[s] = ref::DstageRing{W.lat[s].data(), W.pos.data(), geo_.window};
+    }
     err.clear();
     const ref::DloopResult r =
-        ref::dstage_loop(pack_, geo_, dspark_, loop_, tok_embd_, lm_head_, (int32_t) anchor, pos0, err);
+        ref::dstage_loop(pack_, geo_, dspark_, loop_, tok_embd_, lm_head_, (int32_t) anchor, pos0, err,
+                         live ? rings.data() : nullptr);
     if (!err.empty()) {
         err = "dspark draft: " + err;
         return false;
@@ -174,7 +187,7 @@ const float* DsparkRuntime::window_latent(int w, int stage, int slot) const {
     if (w < 0 || (size_t) w >= windows_.size() || slot < 0 || slot >= geo_.window) return nullptr;
     const Window& W = windows_[(size_t) w];
     if (stage < 0 || (size_t) stage >= W.lat.size() || W.pos[(size_t) slot] < 0) return nullptr;
-    return W.lat[(size_t) stage][(size_t) slot].data();
+    return W.lat[(size_t) stage].data() + (size_t) slot * geo_.head_dim;
 }
 
 }  // namespace basalt::models::ernie55

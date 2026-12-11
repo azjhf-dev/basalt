@@ -497,9 +497,10 @@ def dstage_hc(g, ds, stage: int, kind: str):
     return mp.T.copy(), scale, ds.f32(m + "bias")
 
 
-def dstage_loop(g, ds, pk, anchor: int, pos0=0):
+def dstage_loop(g, ds, pk, anchor: int, pos0=0, ring_lats=None, ring_poss=None):
     """The full draft block (mirrors ref::dstage_loop): [anchor, noise x (B-1)] through the target
-    embeddings, 3 hc-wrapped stages with block-uniform attention, mhc head + norm, lm_head."""
+    embeddings, 3 hc-wrapped stages with block-uniform attention, mhc head + norm, lm_head. With
+    ring_lats/ring_poss (per-stage latent rings), each stage's attention runs windowed."""
     B, H = g["block"], g["H"]
     emb, lm = pk.deq("token_embd.weight"), pk.deq("output.weight")
     streams = [np.stack([emb[anchor if t == 0 else g["noise"]].astype(np.float64)] * 4) for t in range(B)]
@@ -510,7 +511,9 @@ def dstage_loop(g, ds, pk, anchor: int, pos0=0):
         xs = np.stack([
             rmsnorm((mixes[t][0][:, None] * streams[t]).sum(axis=0), an, g["eps"]) for t in range(B)
         ])
-        y = dstage_attn(g, ds, xs, pos0, stage=s, causal=False)
+        y = dstage_attn(g, ds, xs, pos0, stage=s, causal=False,
+                        ring_lat=None if ring_lats is None else ring_lats[s],
+                        ring_pos=None if ring_poss is None else ring_poss[s])
         streams = [hc_post_combine(y[t], streams[t], mixes[t][1], mixes[t][2]) for t in range(B)]
         fn, scale, base = dstage_hc(g, ds, s, "mlp")
         fnorm = ds.bf16(f"model.mtp.{s}.post_attention_layernorm.weight")
@@ -639,7 +642,7 @@ def main(pack_path: str, out_path: str):
     inv_d = yarn_inv_freq(g["rot"], g["comp_base"], 1 / g["yarn_factor"], g["yarn_ctx"], g["beta_fast"], g["beta_slow"])
     rfeats = rng.standard_normal((len(rpos), 3 * g["H"]))
     xw = rng.standard_normal((g["block"], g["H"]))
-    win_outs = []
+    win_outs, rlats, rposs = [], [], []
     for s_ in range(3):
         m_ = f"model.mtp.{s_}."
         kvw_, kvn_ = ds.fp8(m_ + "self_attn.linear_kv_proj.weight"), ds.bf16(m_ + "self_attn.kv_layernorm.weight")
@@ -650,8 +653,14 @@ def main(pack_path: str, out_path: str):
             rope(kv_[None, :], g["hd"] - g["rot"], int(p_), inv_d)
             lat[int(p_) % g["window"]] = kv_
             pos_arr[int(p_) % g["window"]] = p_
+        rlats.append(lat)
+        rposs.append(pos_arr)
         win_outs.append(dstage_attn(g, ds, xw, pos0=pos0w, stage=s_, causal=False,
                                     ring_lat=lat, ring_pos=pos_arr))
+    # the windowed draft block end to end over those rings (mirrors ref::dstage_loop with rings)
+    anchor_w = 2
+    whidden, wlogits = dstage_loop(g, ds, pk, anchor_w, pos0=pos0w, ring_lats=rlats, ring_poss=rposs)
+    wfinal, wconf, wdrafted = dstage_chain(g, ds, whidden, wlogits, anchor_w)
     with open(out_path, "wb") as f:
         f.write(struct.pack("<i", Th))
         f.write(xh.astype("<f4").tobytes())
@@ -703,9 +712,16 @@ def main(pack_path: str, out_path: str):
         f.write(xw.astype("<f4").tobytes())
         for o_ in win_outs:
             f.write(o_.astype("<f4").tobytes())
+        f.write(struct.pack("<i", anchor_w))
+        f.write(whidden.astype("<f4").tobytes())
+        f.write(wlogits.astype("<f4").tobytes())
+        f.write(wfinal.astype("<f4").tobytes())
+        f.write(wconf.astype("<f4").tobytes())
+        f.write(wdrafted.astype("<i4").tobytes())
     print(f"oracle written: hca {hca.shape}, mla {mla.shape}, idx {idx.shape}, hc {Thc}, moe {moe.shape}, "
           f"multimax {V}, dspark attn {dattn.shape} moe {dmoe.shape} chain {finalL.shape} "
-          f"loop {dlogits.shape} windowed {len(win_outs)}x{win_outs[0].shape} -> {out_path}")
+          f"loop {dlogits.shape} windowed {len(win_outs)}x{win_outs[0].shape} "
+          f"winloop {wlogits.shape} -> {out_path}")
 
 
 if __name__ == "__main__":

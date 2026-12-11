@@ -2,8 +2,9 @@
 // independent re-derivation from the same pack: the test loads the chain heads and one stage's attention
 // through the raw reference loaders and recomputes the inject path (feature fold -> stage kv -> weighted
 // rmsnorm -> rope at the position) and the draft block (dstage_loop) itself, then compares against the
-// runtime's ring state and draft output. Also pins the window bookkeeping (slot placement, forget_from,
-// close). Usage: dspark_runtime_test PACK
+// runtime's ring state and draft output: a fresh window drafts the block-only loop, and once history is
+// injected the draft matches dstage_loop over per-stage rings built from the test's own inject math.
+// Also pins the window bookkeeping (slot placement, forget_from, close). Usage: dspark_runtime_test PACK
 #include "models/ernie55/dspark_runtime.hpp"
 
 #include <cmath>
@@ -113,10 +114,16 @@ int main(int argc, char** argv) {
     rp.beta_fast = g.yarn_beta_fast;
     rp.beta_slow = g.yarn_beta_slow;
     const int off = g.head_dim - g.rope_dim;
+    // the independent inject computation, kept as the ring the reference loop is compared against below
+    std::vector<std::vector<float>> ringlat(attn.size(),
+                                            std::vector<float>((size_t) g.window * g.head_dim, 0.f));
+    std::vector<int64_t> ringpos((size_t) g.window, -1);
+    ringpos[(size_t) slot] = pos;
     for (size_t s = 0; s < attn.size(); ++s) {
         Vec kv = matvec(attn[s].kv, gf.data());
         rmsnorm(kv, attn[s].kv_norm, g.rms_eps);
         ref::rope_inplace(kv.data(), off, pos, rp);
+        std::copy(kv.begin(), kv.end(), ringlat[s].begin() + (size_t) slot * g.head_dim);
         const float* got = rt->window_latent(w0, (int) s, slot);
         check(got != nullptr, "window_latent stage " + std::to_string(s));
         if (got) {
@@ -126,7 +133,8 @@ int main(int argc, char** argv) {
         }
     }
 
-    // draft output equals the reference loop on the same pack, tokens and confidences
+    // draft output equals the reference loop on the same pack: the fresh window runs block-only, the
+    // injected window runs the windowed loop over the ring derived above
     ref::DloopWeights lw;
     lw.stages.resize(d.stages.size());
     for (size_t s = 0; s < d.stages.size(); ++s)
@@ -138,25 +146,42 @@ int main(int argc, char** argv) {
     check(ref::read_mat(argv[1], *p.find("output.weight"), lm_head, err), "read output: " + err);
 
     const int64_t anchor = 3, pos0 = 9;
+    auto check_draft = [&](int w, const ref::DloopResult& want, const char* tag) {
+        err.clear();
+        DsparkDraft out;
+        check(rt->draft(w, anchor, pos0, out, err), std::string("draft ") + tag + ": " + err);
+        check(out.n == B, "draft block size");
+        if (err.empty() && out.n == B) {
+            for (int i = 0; i < B - 1; ++i)
+                check(out.token[i] == want.chain.drafted[(size_t) i],
+                      std::string("draft token ") + tag + " " + std::to_string(i) + " == chain draw");
+            int best = 0;
+            for (int v = 1; v < want.chain.logits.rows; ++v)
+                if (want.chain.logits.w[(size_t) v * B + (B - 1)] >
+                    want.chain.logits.w[(size_t) best * B + (B - 1)])
+                    best = v;
+            check(out.token[B - 1] == best,
+                  std::string("draft's last token ") + tag + " is the last column's argmax");
+            const double dc = max_rel_diff(out.conf, want.chain.conf.data(), (size_t) B);
+            check(dc < 1e-5,
+                  std::string("draft confidences ") + tag + " vs reference, max rel " + std::to_string(dc));
+        }
+    };
+    // fresh window: no live ring entries, the draft is the block-only loop
     err.clear();
-    const ref::DloopResult want = ref::dstage_loop(p, g, d, lw, tok_embd, lm_head, (int32_t) anchor, pos0, err);
-    check(err.empty(), "reference dstage_loop: " + err);
-    DsparkDraft out;
-    check(rt->draft(w0, anchor, pos0, out, err), "draft: " + err);
-    check(out.n == B, "draft block size");
-    if (err.empty() && out.n == B) {
-        for (int i = 0; i < B - 1; ++i)
-            check(out.token[i] == want.chain.drafted[(size_t) i],
-                  "draft token " + std::to_string(i) + " == chain draw");
-        int best = 0;
-        for (int v = 1; v < want.chain.logits.rows; ++v)
-            if (want.chain.logits.w[(size_t) v * B + (B - 1)] >
-                want.chain.logits.w[(size_t) best * B + (B - 1)])
-                best = v;
-        check(out.token[B - 1] == best, "draft's last token is the last column's argmax");
-        const double dc = max_rel_diff(out.conf, want.chain.conf.data(), (size_t) B);
-        check(dc < 1e-5, "draft confidences vs reference, max rel " + std::to_string(dc));
-    }
+    const ref::DloopResult want_block =
+        ref::dstage_loop(p, g, d, lw, tok_embd, lm_head, (int32_t) anchor, pos0, err);
+    check(err.empty(), "reference dstage_loop (block-only): " + err);
+    check_draft(w1, want_block, "fresh");
+    // injected window: the draft sees the ring history
+    std::vector<ref::DstageRing> rings(attn.size());
+    for (size_t s = 0; s < attn.size(); ++s)
+        rings[s] = ref::DstageRing{ringlat[s].data(), ringpos.data(), g.window};
+    err.clear();
+    const ref::DloopResult want_ring =
+        ref::dstage_loop(p, g, d, lw, tok_embd, lm_head, (int32_t) anchor, pos0, err, rings.data());
+    check(err.empty(), "reference dstage_loop (windowed): " + err);
+    check_draft(w0, want_ring, "windowed");
 
     // forgetting: entries at/after the position clear, earlier entries survive
     check(rt->inject(w0, 3, feats.data(), err), "inject pos 3: " + err);
@@ -167,6 +192,7 @@ int main(int argc, char** argv) {
     check(rt->window_pos(w0, (int) (pos % rt->window())) == -1, "forget_from clears the position itself");
 
     // close: the window rejects further work and the handle recycles
+    DsparkDraft out;
     rt->close(w0);
     check(!rt->inject(w0, 1, feats.data(), err), "closed window refuses inject");
     check(!rt->draft(w0, anchor, pos0, out, err), "closed window refuses draft");

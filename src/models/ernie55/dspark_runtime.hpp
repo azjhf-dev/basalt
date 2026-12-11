@@ -82,7 +82,7 @@ public:
 private:
     struct Window {
         bool open = true;
-        std::vector<std::vector<ref::Vec>> lat;  // [stage][slot], head_dim floats each
+        std::vector<std::vector<float>> lat;  // [stage][slots * head_dim], flat for the ref's DstageRing
         std::vector<int64_t> pos;           // [slot], -1 = empty
     };
 

@@ -154,9 +154,12 @@ struct DloopResult {
 /// [vocab][H], lm_head [vocab][H]), each embedding repeated to the hc streams; per stage, hc_pre ->
 /// attn_norm -> block-uniform attention -> hc_post -> hc_pre -> ffn_norm -> latent MoE -> hc_post; then
 /// the mhc head collapse, final norm, lm_head, and the chain tail. pos0 is the anchor's sequence
-/// position (rope base for the block).
+/// position (rope base for the block). `rings`, when non-null, holds one DstageRing per stage (the
+/// window's injected history) and each stage's attention runs windowed (dstage_attn_windowed); null is
+/// the block-only pass. This mirrors llama's per-layer draft KV caches: every stage has its own ring,
+/// all stages share the position set.
 DloopResult dstage_loop(const Pack& p, const Geometry& g, const Dspark& d, const DloopWeights& w,
                         const Mat& tok_embd, const Mat& lm_head, int32_t anchor, int64_t pos0,
-                        std::string& err);
+                        std::string& err, const DstageRing* rings = nullptr);
 
 }  // namespace basalt::models::ernie55::ref
