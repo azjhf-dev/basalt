@@ -394,6 +394,23 @@ protected:
         // the window's graph is one per composition AND adapter state: a replay would apply the adapter that was
         // active at capture (its pointers, its scale as a kernel argument), so the epoch joins the key
         key.push_back(m_.lora_epoch);
+        // the rows' adapters (each session's binding; docs/lora.md's per-request selection): device-side, read by
+        // the captured kernels, so a rebinding between windows needs no re-capture - only the resident set does
+        if (m_.lora_row_slot) {
+            int32_t lr[kBatch];
+            int row = 0;
+            bool any = false;
+            for (int k = 0; k < v.n; ++k) {
+                Session& se = *static_cast<Session*>(v.ss[k]);
+                const int lad = lora_slot_bound(m_, se.st_.lora_binding);
+                for (int t = 0; t < v.w.segs[(size_t) k].rows; ++t) {
+                    lr[row++] = lad;
+                    any = any || lad >= 0;
+                }
+            }
+            cudaMemcpyAsync(m_.lora_row_slot, lr, (size_t) row * sizeof(int32_t), cudaMemcpyHostToDevice, v.stream);
+            m_.lora_rows_any = any;
+        }
         for (int i = 0; i < v.n; ++i) {
             Session& se = *static_cast<Session*>(v.ss[i]);
             if (se.drafter_)
@@ -676,6 +693,25 @@ public:
             if (!ok) return fail(m_.o.arch + ": a parked conversation has other caches");
         }
         pend_T_ = 0;
+        return {};
+    }
+
+    // LORABIND's reach into the session (docs/lora.md's per-request adapters): the slot its prompts and windows run
+    // with until rebinding.  A name not resident is refused, the binding unchanged; the epoch bump re-forms the
+    // captured graphs (a window's graph baked the binding it was captured under).
+    Result set_lora_binding(const std::string& name) override {
+        if (name.empty() || name == "follow") {
+            st_.lora_binding = -1;
+        } else if (name == "off") {
+            st_.lora_binding = -2;
+        } else {
+            int at = -1;
+            for (size_t i = 0; i < m_.lora_slots.size(); ++i)
+                if (m_.lora_slots[i].name == name) at = (int) i;
+            if (at < 0) return {Status::Error, m_.o.arch + ": no adapter named '" + name + "' (LORALIST names them)"};
+            st_.lora_binding = at;
+        }
+        ++m_.lora_epoch;
         return {};
     }
 

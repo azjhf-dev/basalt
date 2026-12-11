@@ -257,6 +257,37 @@ Flow Runtime::dispatch() {
         std::fflush(stdout);
         return Flow::next;
     }
+    // LORABIND <slot> <name>|off|follow: the batch slot's session runs its prompts and windows with the named
+    // adapter until rebinding (off: the base model; follow: the active one, the default).  docs/lora.md's
+    // per-request selection.  Replies LORABIND ok.
+    if (line.rfind("LORABIND ", 0) == 0) {
+        std::string berr;
+        if (batch_on()) {
+            berr = "LORABIND: not while batch slots are decoding";
+        } else {
+            const std::string rest = line.substr(9);
+            const size_t sp = rest.find(' ');
+            const std::string slot = rest.substr(0, sp);
+            const std::string name = sp == std::string::npos ? "" : rest.substr(sp + 1);
+            char* e = nullptr;
+            const long b = std::strtol(slot.c_str(), &e, 10);
+            if (e == slot.c_str() || *e != '\0' || name.empty()) {
+                berr = "LORABIND <slot> <name>|off|follow";
+            } else if (b < 0 || b >= (long) bs.size()) {
+                berr = "LORABIND: no batch slot " + slot;
+            } else if (model::Result r = slot_session((int) b).set_lora_binding(name); !r.ok()) {
+                berr = r.message;
+            } else {
+                std::printf("LORABIND ok\n");
+                std::fflush(stdout);
+            }
+        }
+        if (!berr.empty()) {
+            std::printf("ERR %s\n", berr.c_str());
+            std::fflush(stdout);
+        }
+        return Flow::next;
+    }
     // SLEEP / WAKE, between requests: the expert cache gives its VRAM back down to its smallest size (every
     // expert keeps a RAM copy and the slot it held is remembered), so the process can be suspended with little
     // VRAM left to save; WAKE maps the cache again and puts each expert back in its slot.  Reply: a VRAM line.

@@ -176,6 +176,13 @@ public:
     virtual Result prepare() { return {}; }
     /// The prompt is read: workspaces a part kept with `more` go back.
     virtual void end_prompt() {}
+    /// Binds the session to a resident LoRA adapter (docs/lora.md's per-request adapters): its prompts and windows
+    /// run with it until rebinding.  "off" forces the base model; "" or "follow" tracks the model's active adapter
+    /// (the default).  Not while the session's slot is mid-window.
+    virtual Result set_lora_binding(const std::string& name) {
+        (void) name;
+        return {Status::NotImplemented, "this model carries no LoRA adapter"};
+    }
     /// A logit bias (device copy, n_vocab floats) for the next draws; null clears it.
     virtual Result set_logit_bias(const float* bias) { (void) bias; return {Status::NotImplemented, "this model takes no logit bias"}; }
     /// Draws the token of row `row` of the last decoded window again under `bias` (n_vocab floats): the grammar's mask.

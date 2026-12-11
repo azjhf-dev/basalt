@@ -383,6 +383,16 @@ bool attach_lora(Model& m, const LoraAdapter& ad, const std::string& name, std::
         m.cs.lora_r = m.cs.lora_delta + (size_t) kChunk * H;
         m.lora_scratch_rank = ad.rank();
     }
+    if (!m.lora_row_slot) {   // a batch window's per-row adapter array (docs/lora.md's per-request selection)
+        void* rs = nullptr;
+        if (cudaMalloc(&rs, (size_t) kBatch * sizeof(int32_t)) != cudaSuccess) {
+            cudaGetLastError();
+            err = m.o.arch + ": no device memory for the LoRA row bindings";
+            return false;
+        }
+        m.owned.push_back(rs);
+        m.lora_row_slot = (int32_t*) rs;
+    }
     m.lora_slots.push_back(std::move(slot));
     if (m.lora_active < 0) m.lora_active = (int) m.lora_slots.size() - 1;
     ++m.lora_epoch;   // the captured window/batch graphs baked the pre-attach adapter state in; they re-capture
@@ -448,6 +458,10 @@ void detach_lora(Model& m, const std::string& name) {
         m.ws.lora_delta = m.ws.lora_r = nullptr;
         m.cs.lora_delta = m.cs.lora_r = nullptr;
         m.lora_scratch_rank = 0;
+        cudaFree(m.lora_row_slot);   // the batch windows' row bindings go with it
+        gone.push_back(m.lora_row_slot);
+        m.lora_row_slot = nullptr;
+        m.lora_rows_any = false;
     }
     std::vector<void*> keep;
     keep.reserve(m.owned.size());

@@ -110,9 +110,11 @@ void candidate_path(const float* lp_rows, int stride, int top, const float* h, c
 
 /// A runtime LoRA adapter's two products (docs/lora.md): tmp[t][k] = x[t] . a[k] for the adapter's fp16 factor A
 /// [R][K] (the GGUF's storage), x fp32 [T][K]; then y[t][n] = or += scale * tmp[t] . b[n] for fp16 B [N][R], y fp32
-/// [T][N] (`add` chooses = or +=).  Rank R is small; fp32 accumulation throughout.
+/// [T][N] (`add` chooses = or +=).  Rank R is small; fp32 accumulation throughout.  lora_product_b's row_slot (null:
+/// every row) restricts its writes to the rows whose adapter is `want` - a batch window's per-row adapters
+/// (docs/lora.md's per-request selection), the array read on the device so a rebinding needs no re-capture.
 void lora_product_a(const float* x, const uint16_t* a, float* tmp, int64_t T, int64_t R, int64_t K, void* stream);
 void lora_product_b(const float* tmp, const uint16_t* b, float* y, float scale, int64_t T, int64_t N, int64_t R,
-                    bool add, void* stream);
+                    bool add, void* stream, const int32_t* row_slot = nullptr, int32_t want = 0);
 
 }  // namespace basalt::kernels

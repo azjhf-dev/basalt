@@ -194,14 +194,62 @@ void note(const LoraDev* d, int T, int kernels_n) {
 
 // layer il's adapter pairs (one per target, the unadapted ones null), null when the run has no adapter; the
 // drafter's layers pass il -1 and so never see one (the target verifies: its output stays the pack's exact output)
-const LoraDev* lora_layer(Model& m, int il) {
-    if (il < 0 || m.lora_active < 0) return nullptr;
-    const LoraDev* lw = m.lora_slots[(size_t) m.lora_active].layers[(size_t) il].data();
+// the slot's pairs for layer il (one per target, the unadapted ones null), null when the slot adapts nothing there
+// or the run has none; the drafter's layers pass il -1 and so never see one (the target verifies: its output stays
+// the pack's exact output)
+const LoraDev* lora_layer_slot(Model& m, int il, int slot) {
+    if (il < 0 || slot < 0) return nullptr;
+    const LoraDev* lw = m.lora_slots[(size_t) slot].layers[(size_t) il].data();
     // a zero scale is the adapter switched off at runtime (set_user_scale + sync_lora_scale): every product and
     // path behaves as if none were attached, the fused epilogues back on and no delta launches
     for (int t = 0; t < kLoraTargets; ++t)
         if (lw[t].a) return lw[t].scale == 0.0f ? nullptr : lw;
     return lw;   // this layer carries nothing either way
+}
+const LoraDev* lora_layer(Model& m, int il) { return lora_layer_slot(m, il, m.lora_active); }
+
+// ---- a batch window's per-row adapter selection (docs/lora.md's per-request adapters): every resident slot's delta
+// for the (layer, target), each masked to the rows bound to it.  The kernels read m.lora_row_slot on the device, so
+// a rebinding between windows needs no re-capture; the set of launches follows the resident slots, which lora_epoch
+// guards.
+
+// any resident slot adapting the (layer, target)?
+bool lora_rows_has(const Model& m, int il, LoraTarget t) {
+    for (const LoraSlot& sl : m.lora_slots)
+        if (sl.layers[(size_t) il][(int) t].a) return true;
+    return false;
+}
+
+// y[T][out] += each slot's (x . A) . B on its bound rows
+void lora_add_rows(Model& m, int il, LoraTarget t, const float* x, float* y, int T, float* rbuf, cudaStream_t s) {
+    for (size_t i = 0; i < m.lora_slots.size(); ++i) {
+        const LoraDev& d = m.lora_slots[i].layers[(size_t) il][(int) t];
+        if (!d.a || d.scale == 0.0f) continue;
+        kernels::lora_product_a(x, d.a, rbuf, T, d.r, d.in, s);
+        kernels::lora_product_b(rbuf, d.b, y, d.scale, T, d.out, d.r, true, s, m.lora_row_slot, (int32_t) i);
+        lora_stats::note(&d, T, 2);
+    }
+}
+
+// the same for a residual-adding target: the delta zeroed once (a target's width is adapter-independent), each
+// slot's bound rows written, then one add into the BF16 residual - rows bound to no slot keep the base values
+void lora_residual_rows(Model& m, int il, LoraTarget t, const float* x, uint16_t* res, float* delta, float* rbuf, int T,
+                        cudaStream_t s) {
+    int out = 0;
+    for (const LoraSlot& sl : m.lora_slots) {
+        const LoraDev& d = sl.layers[(size_t) il][(int) t];
+        if (d.a) { out = d.out; break; }
+    }
+    if (out == 0) return;
+    cudaMemsetAsync(delta, 0, (size_t) T * (size_t) out * sizeof(float), s);
+    for (size_t i = 0; i < m.lora_slots.size(); ++i) {
+        const LoraDev& d = m.lora_slots[i].layers[(size_t) il][(int) t];
+        if (!d.a || d.scale == 0.0f) continue;
+        kernels::lora_product_a(x, d.a, rbuf, T, d.r, d.in, s);
+        kernels::lora_product_b(rbuf, d.b, delta, d.scale, T, d.out, d.r, false, s, m.lora_row_slot, (int32_t) i);
+        lora_stats::note(&d, T, 3);
+    }
+    kernels::add_scaled(res, delta, nullptr, (int64_t) T * out, s);
 }
 
 // y[T][out] += scale * (x . A) . B, x the rows the base product read (before its quantization)
@@ -309,19 +357,22 @@ void text_positions(std::vector<int32_t>& p3, int T, int64_t pos, int64_t delta)
 // the gated attention output's product: gate, ready and add into the residual rows (on the window gemm the attention
 // merge left the gated bf16 rows in m.ws.xq; an adapter's output delta needs the fp32 rows, so its run merges ungated
 // and gates here), then the adapter's delta from the gated rows
-void win_attn_out(Model& m, const Layer& L, const LoraDev* lw, int T, cudaStream_t s) {
+void win_attn_out(Model& m, const Layer& L, const LoraDev* lw, int T, cudaStream_t s, const int32_t* row_slot = nullptr,
+                  int il = -1) {
     const Geometry& g = m.g;
     WindowScratch& b = m.ws;
     const LoraDev* lo = lw ? &lw[(int) LoraTarget::AttnOutput] : nullptr;
+    const bool rows_lo = row_slot != nullptr && lora_rows_has(m, il, LoraTarget::AttnOutput);
     const void* yq;
-    if (on_wg(L.o.type) && !(lo && lo->a)) {
+    if (on_wg(L.o.type) && !(lo && lo->a) && !rows_lo) {
         yq = b.xq;
     } else {
         kernels::attn_gate(b.ao, b.qfull, b.ag, T, g.n_head, s);
         yq = wact(m, b.ag, L.o.type, (int64_t) g.n_head * g.head_dim, T, s);
     }
     prod_add(m, L.o, yq, b.x, T, s);
-    lora_residual(m, lo, b.ag, b.x, b.lora_delta, b.lora_r, T, s);
+    if (row_slot) lora_residual_rows(m, il, LoraTarget::AttnOutput, b.ag, b.x, b.lora_delta, b.lora_r, T, s);
+    else lora_residual(m, lo, b.ag, b.x, b.lora_delta, b.lora_r, T, s);
 }
 
 // a GDN layer's recurrence arguments but its rows and state (the window's: the qkv rows, b.xn, b.z in, b.y out)
@@ -351,21 +402,28 @@ kernels::DecRecArgs gdn_args(Model& m, const Layer& L) {
 }
 
 void win_attn(Model& m, const Layer& L, const LoraDev* lw, uint16_t* kc, uint16_t* vc, int T, int64_t pos, cudaStream_t s,
-              kernels::KvInt8 q8 = {}, kernels::KvFar far_kv = {}) {
+              kernels::KvInt8 q8 = {}, kernels::KvFar far_kv = {}, const int32_t* row_slot = nullptr, int il = -1) {
     const Geometry& g = m.g;
     WindowScratch& b = m.ws;
     const int H = g.n_embd;
     const void* xq = wnorm(m, b.x, L.attn_norm, b.xn, L.q.type, H, T, g.eps, s);
     prod_group(m, b.xn, xq, L.q.type, {{&L.q, b.qfull}, {&L.k, b.k}, {&L.v, b.v}}, T, s);
-    lora_add(m, lw ? &lw[(int) LoraTarget::AttnQ] : nullptr, b.xn, b.qfull, T, b.lora_r, s);
-    lora_add(m, lw ? &lw[(int) LoraTarget::AttnK] : nullptr, b.xn, b.k, T, b.lora_r, s);
-    lora_add(m, lw ? &lw[(int) LoraTarget::AttnV] : nullptr, b.xn, b.v, T, b.lora_r, s);
+    if (row_slot) {   // a batch window's per-row adapters
+        lora_add_rows(m, il, LoraTarget::AttnQ, b.xn, b.qfull, T, b.lora_r, s);
+        lora_add_rows(m, il, LoraTarget::AttnK, b.xn, b.k, T, b.lora_r, s);
+        lora_add_rows(m, il, LoraTarget::AttnV, b.xn, b.v, T, b.lora_r, s);
+    } else {
+        lora_add(m, lw ? &lw[(int) LoraTarget::AttnQ] : nullptr, b.xn, b.qfull, T, b.lora_r, s);
+        lora_add(m, lw ? &lw[(int) LoraTarget::AttnK] : nullptr, b.xn, b.k, T, b.lora_r, s);
+        lora_add(m, lw ? &lw[(int) LoraTarget::AttnV] : nullptr, b.xn, b.v, T, b.lora_r, s);
+    }
     kernels::attn_qk_prepare(b.qfull, b.k, b.v, L.q_norm, L.k_norm, g.eps, g.rope, b.pos, T, g.n_head, g.n_kv, b.qo, kc, vc,
                              pos, s, 256, true, 0, b.pos0, q8, far_kv);
-    const bool gated = on_wg(L.o.type) && !(lw && lw[(int) LoraTarget::AttnOutput].a);   // the merge gates and readies the rows for o
+    const bool gated = on_wg(L.o.type) && !(lw && lw[(int) LoraTarget::AttnOutput].a) &&
+                       !(row_slot && lora_rows_has(m, il, LoraTarget::AttnOutput));   // the merge gates and readies the rows for o
     kernels::gqa_decode_attn(b.qo, kc, vc, g.n_head, g.n_kv, pos, T, b.attn, m.o.max_context, gated ? nullptr : b.ao, s, b.pos0, q8,
                              gated ? b.qfull : nullptr, gated ? (uint16_t*) b.xq : nullptr, far_kv);
-    win_attn_out(m, L, lw, T, s);
+    win_attn_out(m, L, lw, T, s, row_slot, il);
 }
 
 void win_gdn(Model& m, SessionState& st, const Layer& L, int gi, int T, cudaStream_t s) {
@@ -387,7 +445,8 @@ void win_gdn(Model& m, SessionState& st, const Layer& L, int gi, int T, cudaStre
     prod_add(m, L.out, on_wg(L.out.type) ? b.xq : wact(m, b.y, L.out.type, g.value_width(), T, s), b.x, T, s);
 }
 
-void win_ffn(Model& m, const Layer& L, const LoraDev* lw, int T, cudaStream_t s) {
+void win_ffn(Model& m, const Layer& L, const LoraDev* lw, int T, cudaStream_t s, const int32_t* row_slot = nullptr,
+             int il = -1) {
     const Geometry& g = m.g;
     WindowScratch& b = m.ws;
     const int H = g.n_embd;
@@ -395,6 +454,20 @@ void win_ffn(Model& m, const Layer& L, const LoraDev* lw, int T, cudaStream_t s)
     const LoraDev* lu = lw ? &lw[(int) LoraTarget::FfnUp] : nullptr;
     const LoraDev* ld = lw ? &lw[(int) LoraTarget::FfnDown] : nullptr;
     const void* xq = wnorm(m, b.x, L.ffn_norm, b.xn, L.gate.type, H, T, g.eps, s);
+    if (row_slot && (lora_rows_has(m, il, LoraTarget::FfnGate) || lora_rows_has(m, il, LoraTarget::FfnUp) ||
+                     lora_rows_has(m, il, LoraTarget::FfnDown))) {
+        // a batch window's per-row adapters: the base products unfused (prod_swiglu's adapter branch's shape),
+        // each slot's deltas masked to its bound rows
+        prod(m, L.gate, xq, b.g, T, s);
+        lora_add_rows(m, il, LoraTarget::FfnGate, b.xn, b.g, T, b.lora_r, s);
+        const void* uq = L.up.type != L.gate.type ? wact(m, b.xn, L.up.type, L.up.cols, T, s) : xq;
+        prod(m, L.up, uq, b.u, T, s);
+        lora_add_rows(m, il, LoraTarget::FfnUp, b.xn, b.u, T, b.lora_r, s);
+        kernels::swiglu_scaled(b.g, b.u, nullptr, nullptr, b.h, T, L.gate.rows, L.gate.rows, s);
+        prod_add(m, L.down, wact(m, b.h, L.down.type, g.n_ff, T, s), b.x, T, s);
+        lora_residual_rows(m, il, LoraTarget::FfnDown, b.h, b.x, b.lora_delta, b.lora_r, T, s);
+        return;
+    }
     if ((lg && lg->a) || (lu && lu->a) || (ld && ld->a)) {   // h fp32 for the down delta, the fused paths out (prod_swiglu's)
         prod_swiglu(m, L.gate, L.up, b.xn, xq, b.h, T, s, nullptr, lg, lu);
         prod_add(m, L.down, wact(m, b.h, L.down.type, g.n_ff, T, s), b.x, T, s);
@@ -776,15 +849,17 @@ void window_body(Model& m, SessionState& st, int T, int64_t pos) {
     const int H = g.n_embd;
     kernels::PdlScope pdl(true);   // the window gemm and its packs start early: their weights are read meanwhile
     if (m.lb == 0) embed_rows(m, b.tok, T, s);
+    const int lad = lora_slot_bound(m, st.lora_binding);   // the session's adapter (its binding, else the active slot)
     window_layers(m, T, st.dacc, [&](int il) {
         const Layer& L = w.layers[(size_t) il];
         if (L.kind == Mixer::Gdn) {
             win_gdn(m, st, L, m.gdn_index[(size_t) il], T, s);
         } else {
             const int ai = m.attn_index[(size_t) il];
-            win_attn(m, L, lora_layer(m, il), st.kc[(size_t) ai], st.vc[(size_t) ai], T, pos, s, st.kq[(size_t) ai], st.far_kv[(size_t) ai]);
+            win_attn(m, L, lora_layer_slot(m, il, lad), st.kc[(size_t) ai], st.vc[(size_t) ai], T, pos, s, st.kq[(size_t) ai],
+                     st.far_kv[(size_t) ai]);
         }
-        win_ffn(m, L, lora_layer(m, il), T, s);
+        win_ffn(m, L, lora_layer_slot(m, il, lad), T, s);
     }, s);
     if (m.lb > 0) return;   // the second card of a split has no head
     prod(m, w.head, wnorm(m, b.x, w.out_norm, b.xn, w.head.type, H, T, g.eps, s), st.logits, T, s);
@@ -867,15 +942,22 @@ namespace {
 
 int32_t* batch_pos0(Model& m) { return reinterpret_cast<int32_t*>(reinterpret_cast<char*>(m.ws.btab) + offsetof(BatchTable, pos0)); }
 
-void batch_attn(Model& m, const Layer& L, const LoraDev* lw, int ai, const BatchSeg* segs, int S, int rows, cudaStream_t s) {
+void batch_attn(Model& m, const Layer& L, const LoraDev* lw, int ai, const BatchSeg* segs, int S, int rows, cudaStream_t s,
+                const int32_t* row_slot = nullptr, int il = -1) {
     const Geometry& g = m.g;
     WindowScratch& b = m.ws;
     const int H = g.n_embd, AQ = g.n_head * g.head_dim, KV = g.n_kv * g.head_dim;
     const void* xq = wnorm(m, b.x, L.attn_norm, b.xn, L.q.type, H, rows, g.eps, s);
     prod_group(m, b.xn, xq, L.q.type, {{&L.q, b.qfull}, {&L.k, b.k}, {&L.v, b.v}}, rows, s);
-    lora_add(m, lw ? &lw[(int) LoraTarget::AttnQ] : nullptr, b.xn, b.qfull, rows, b.lora_r, s);
-    lora_add(m, lw ? &lw[(int) LoraTarget::AttnK] : nullptr, b.xn, b.k, rows, b.lora_r, s);
-    lora_add(m, lw ? &lw[(int) LoraTarget::AttnV] : nullptr, b.xn, b.v, rows, b.lora_r, s);
+    if (row_slot) {   // the window's per-row adapters
+        lora_add_rows(m, il, LoraTarget::AttnQ, b.xn, b.qfull, rows, b.lora_r, s);
+        lora_add_rows(m, il, LoraTarget::AttnK, b.xn, b.k, rows, b.lora_r, s);
+        lora_add_rows(m, il, LoraTarget::AttnV, b.xn, b.v, rows, b.lora_r, s);
+    } else {
+        lora_add(m, lw ? &lw[(int) LoraTarget::AttnQ] : nullptr, b.xn, b.qfull, rows, b.lora_r, s);
+        lora_add(m, lw ? &lw[(int) LoraTarget::AttnK] : nullptr, b.xn, b.k, rows, b.lora_r, s);
+        lora_add(m, lw ? &lw[(int) LoraTarget::AttnV] : nullptr, b.xn, b.v, rows, b.lora_r, s);
+    }
     // each segment's queries and cache cells, then every segment's attention in one launch
     int row = 0;
     kernels::GqaSeg as[kBatch];
@@ -896,10 +978,11 @@ void batch_attn(Model& m, const Layer& L, const LoraDev* lw, int ai, const Batch
         as[k].far_kv = st.far_kv[(size_t) ai];
         row += T;
     }
-    const bool gated = on_wg(L.o.type) && !(lw && lw[(int) LoraTarget::AttnOutput].a);
+    const bool gated = on_wg(L.o.type) && !(lw && lw[(int) LoraTarget::AttnOutput].a) &&
+                       !(row_slot && lora_rows_has(m, il, LoraTarget::AttnOutput));
     kernels::gqa_decode_attn_segs(b.qo, g.n_head, g.n_kv, as, S, b.attn, m.o.max_context, gated ? nullptr : b.ao, s,
                                   gated ? b.qfull : nullptr, gated ? (uint16_t*) b.xq : nullptr);
-    win_attn_out(m, L, lw, rows, s);
+    win_attn_out(m, L, lw, rows, s, row_slot, il);
 }
 
 void batch_gdn(Model& m, const Layer& L, int gi, const BatchSeg* segs, int S, int rows, int max_n, cudaStream_t s) {
@@ -953,12 +1036,14 @@ void batch_body(Model& m, const BatchSeg* segs, int S) {
     {
         kernels::PdlScope pdl(true);
         if (m.lb == 0) embed_rows(m, b.tok, rows, s);
-        // the block drafter's features packed in b.dacc until every session has its own
+        // the block drafter's features packed in b.dacc until every session has its own.  row_sel: the per-row
+        // adapters batch_stage uploaded (null: no row names a slot, the plain base path - so lw stays null too)
+        const int32_t* row_sel = m.lora_rows_any ? m.lora_row_slot : nullptr;
         window_layers(m, rows, b.dacc, [&](int il) {
             const Layer& L = w.layers[(size_t) il];
             if (L.kind == Mixer::Gdn) batch_gdn(m, L, m.gdn_index[(size_t) il], segs, S, rows, max_n, s);
-            else batch_attn(m, L, lora_layer(m, il), m.attn_index[(size_t) il], segs, S, rows, s);
-            win_ffn(m, L, lora_layer(m, il), rows, s);
+            else batch_attn(m, L, nullptr, m.attn_index[(size_t) il], segs, S, rows, s, row_sel, il);
+            win_ffn(m, L, nullptr, rows, s, row_sel, il);
         }, s);
         if (m.lb > 0) return;   // the second card of a split has no head
         prod(m, w.head, wnorm(m, b.x, w.out_norm, b.xn, w.head.type, H, rows, g.eps, s), b.hl, rows, s);
@@ -1076,6 +1161,7 @@ void chunk_layers(Model& m, SessionState& st, int T, int64_t pos, int l0, int l1
     size_t next_target = 0;
     if (taps)
         while (next_target < taps->target_layers.size() && taps->target_layers[next_target] < l0) ++next_target;
+    const int lad = lora_slot_bound(m, st.lora_binding);   // the session's adapter (its binding, else the active slot)
     for (int il = l0; il < l1; ++il) {
         const Layer& L = w.layers[(size_t) il];
         const bool unread = il == g.n_layers - 1 && !last_read;
@@ -1083,11 +1169,12 @@ void chunk_layers(Model& m, SessionState& st, int T, int64_t pos, int l0, int l1
             chunk_gdn(m, st, L, m.gdn_index[(size_t) il], T, s);
         } else {
             const int ai = m.attn_index[(size_t) il];
-            chunk_attn(m, L, lora_layer(m, il), st.kc[(size_t) ai], st.vc[(size_t) ai], T, pos, s, st.kq[(size_t) ai], unread, st.far_kv[(size_t) ai]);
+            chunk_attn(m, L, lora_layer_slot(m, il, lad), st.kc[(size_t) ai], st.vc[(size_t) ai], T, pos, s, st.kq[(size_t) ai], unread,
+                       st.far_kv[(size_t) ai]);
             if (!unread) prefetch_from(il + 1);
         }
         if (unread) break;
-        chunk_ffn(m, L, lora_layer(m, il), T, s);
+        chunk_ffn(m, L, lora_layer_slot(m, il, lad), T, s);
         if (taps && next_target < taps->target_layers.size() && taps->target_layers[next_target] == il)
             chunk_tap(m, st, T, *taps, next_target++);
     }

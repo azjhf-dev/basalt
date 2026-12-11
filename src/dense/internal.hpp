@@ -174,6 +174,9 @@ public:
     // adapter, the old scale, or a freed slot's copies.  The epoch is mixed into the batch key and checked before
     // a window graph's replay, so the next window of either kind runs direct and is captured afresh.
     uint64_t lora_epoch = 0;
+    int32_t* lora_row_slot = nullptr;            // device [kBatch]: a batch window's adapter per row (-1: none), uploaded
+                                                 // per window by batch_stage; null until the first slot attaches
+    bool lora_rows_any = false;                  // the uploaded rows name a slot (batch_body's rows mode)
     int n_gdn = 0, n_attn = 0;                   // the GDN and attention layers among them
     std::vector<int> gdn_index, attn_index;      // per layer: its index among the card's GDN or attention layers (-1)
     // the batch windows' graphs, one per composition (model/batch_driver.hpp captures them on one card; a layer split's
@@ -235,6 +238,10 @@ struct SessionState {
     float* logits = nullptr;                     // [kWindow][n_vocab]
     int32_t* picks = nullptr;                    // device [kWindow]
     int64_t rope_delta = 0;                      // rope position - cell index for the next text token
+    // the adapter this session's prompts and windows run with (docs/lora.md's per-request adapters): -1 follows the
+    // model's active slot (the default), -2 forces the base model, >= 0 pins that lora_slots entry.  Changed through
+    // Session::set_lora_binding, which bumps Model::lora_epoch so the captured graphs re-form.
+    int lora_binding = -1;
     cudaGraphExec_t wg[2][kWindow + 1] = {};     // the decode window of T rows, captured once per T and state buffer
     uint64_t wg_epoch[2][kWindow + 1] = {};      // the Model::lora_epoch each wg entry was captured under (replay checks it)
     // the drafter (null without one): its KV, the last window's normed hidden rows, and the row waiting for the
@@ -291,6 +298,14 @@ struct BatchSeg {
     int T = 0;
     int64_t pos = 0;
 };
+
+// The slot a session's own forward (its decode windows, its prompt chunks) applies: its binding resolved (-1: no
+// adapter).  A binding past the set (its slot unloaded) falls back to the active slot.
+inline int lora_slot_bound(const Model& m, int binding) {
+    if (binding == -1) return m.lora_active;
+    if (binding == -2) return -1;
+    return binding < (int) m.lora_slots.size() ? binding : m.lora_active;
+}
 void stage_batch(Model& m, const BatchSeg* segs, int S, const int32_t* tokens, const int32_t* pos3);
 void batch_body(Model& m, const BatchSeg* segs, int S);
 bool forward_batch(Model& m, const BatchSeg* segs, int S, const int32_t* tokens, const int32_t* pos3, std::string& err);
