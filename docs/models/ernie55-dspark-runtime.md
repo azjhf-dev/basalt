@@ -5,7 +5,7 @@ aliases: [ernie55-dspark-runtime-design]
 ---
 # ERNIE 5.5 DSpark: draft/verify runtime design and host bring-up
 
-Iteration 17, 2026-12-09; updated iteration 19, 2026-12-11 (the loop over the ring lands). The
+Iteration 17, 2026-12-09; updated iteration 20, 2026-12-12 (the chain tail kernel lands). The
 drafter's math has been settled and oracle-cross-checked end to end
 (iterations 13-16). This iteration pins how the runtime DRIVES that math in a serving loop: sessions,
 windows, the inject path, and forgetting, as a host-side runtime (`src/models/ernie55/dspark_runtime.*`)
@@ -94,12 +94,21 @@ reference loop over the test's own independently injected ring (tokens and confi
 windowed loop cross-checks the oracle end to end (hidden 1.4e-4, logits 7.4e-4, chain logits 2.8e-3
 under the unit-variance random weights, drafted tokens exact).
 
+**Iteration 20 added the chain tail kernel.** `kernels/dspark_chain.{hpp,cu}` is the whole chain tail
+(markov bias over the previous draw, base-logit add, confidence head, multimax with masked_fill
+semantics, in-chain argmax conditioning) as a CUDA kernel: sequential over the block's columns, V
+threads per column for the logits, one scan for the argmax (first-strictly-greatest, the reference's
+tie semantics), CPU fallback compiling the identical code. Parity-tested against the oracle's chain
+fixtures and `ref::dstage_chain` (logits 1.4e-6 vs the float64 oracle, drafted tokens exact). The
+windowed-attention kernel and both DSpark kernel tests are now also wired into CMake (model_ernie55
+gains the dspark sources; `ernie55_dstage_kernel_test`, `ernie55_dchain_kernel_test`).
+
 Not here yet:
 - **Verify staging (stage/commit).** deepseek41 stages a candidate verify window's latents on a stream
   and commits the accepted prefix. The host runtime injects synchronously per committed position; the
   staged variant matters only for overlap on device.
-- **The CUDA draft runtime** itself: the iteration-18 kernel is one stage op; the windowed loop's
-  quantized matvecs, MoE and chain kernels of the loop are future iterations (deepseek41's
+- **The CUDA draft runtime** itself: the stage loop's quantized matvecs and MoE kernels, plus the
+  orchestration that drives attention + chain kernels per draft, are future iterations (deepseek41's
   dspark_kernels.cu is the model).
 
 ## Confidence policy
